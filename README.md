@@ -1,0 +1,48 @@
+# tiny-dungeon
+
+> A tiny roguelike in your browser — procedural dungeons, fog of war and crunchy pixel art.
+
+A turn-based dungeon crawler written from scratch in TypeScript on a plain `<canvas>`: no game engine, no framework,
+just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn 3×5 bitmap font.
+
+## Features
+
+- [x] Vite + TypeScript scaffold with a fixed-timestep game loop — 60 updates/s with render interpolation, integer-scaled pixel-perfect canvas, keyboard input, bitmap font, F3 debug overlay and auto-pause on blur
+- [ ] Tile renderer and pixel-art tileset
+- [ ] BSP dungeon generation
+- [ ] Player movement, collision and turn system
+- [ ] Shadowcasting FOV and fog of war
+- [ ] Enemies with chase AI
+- [ ] Combat, HP and floating damage numbers
+- [ ] Juice — screen shake, hit flash, particles
+- [ ] Items, potions and inventory
+- [ ] Stairs, multiple floors, difficulty scaling
+- [ ] HUD, title / game-over screens and SFX
+- [ ] Live demo on GitHub Pages
+
+## Controls
+
+| Key | Action |
+|---|---|
+| Arrows / WASD | Move |
+| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, scale) |
+| P / Esc | Pause |
+
+## Stack
+
+- [Vite](https://vite.dev) + TypeScript
+- Canvas 2D — no engine, no runtime dependencies
+- [oxlint](https://oxc.rs) for linting
+
+## Run locally
+
+```bash
+npm install
+npm run dev
+```
+
+Open http://localhost:5173.
+
+## License
+
+[MIT](LICENSE) © Jorge Garrido
