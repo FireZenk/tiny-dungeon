@@ -1,23 +1,17 @@
 import { drawText, drawTextCentered } from './engine/font'
 import { GameLoop } from './engine/loop'
 import { Input } from './engine/input'
+import { clamp, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
+import { Lighting } from './gfx/lighting'
+import { TileRenderer } from './gfx/renderer'
+import { TILE, Tileset } from './gfx/tileset'
+import { PALETTE } from './palette'
+import { demoMap } from './world/demo'
+import type { TileMap } from './world/tilemap'
 
-/** Shared palette — a small, moody dungeon ramp. */
-export const PALETTE = {
-  void: '#0d0b14',
-  stoneDark: '#1c1826',
-  stone: '#262033',
-  stoneLight: '#332b45',
-  ember: '#f2a65a',
-  flame: '#ffd27a',
-  bone: '#e8e1cf',
-  dim: '#7a6f8f',
-  blood: '#c8445a',
-}
-
-const TILE = 16
 const HERO_SPEED = 72 // px per second
+const CAMERA_LAG = 8 // higher = snappier follow
 
 // 8×8 placeholder hero: a hooded wanderer. '.' transparent, letters index COLORS.
 const HERO_SPRITE = [
@@ -47,16 +41,26 @@ export class Game {
   private readonly screen: Screen
   private readonly input = new Input()
   private readonly loop: GameLoop
+  private readonly tileset = new Tileset()
+  private readonly tiles = new TileRenderer(this.tileset)
+  private readonly lighting = new Lighting()
+  private readonly map: TileMap = demoMap()
 
   // Previous and current simulation state, interpolated on render.
-  private prev: Vec = { x: VIEW_W / 2 - 4, y: VIEW_H / 2 - 4 }
+  private prev: Vec = { x: 7 * TILE + 4, y: 3 * TILE + 4 }
   private hero: Vec = { ...this.prev }
+  private prevCam: Vec = { x: 0, y: 0 }
+  private cam: Vec = { x: 0, y: 0 }
   private time = 0
   private flicker = 1
   private showDebug = false
+  private showTileset = false
 
   constructor(parent: HTMLElement) {
     this.screen = new Screen(parent)
+    this.tiles.setMap(this.map)
+    this.cam = this.cameraTarget()
+    this.prevCam = { ...this.cam }
     this.loop = new GameLoop({
       update: (dt) => this.update(dt),
       render: (alpha) => this.render(alpha),
@@ -76,23 +80,35 @@ export class Game {
   private update(dt: number) {
     const { input } = this
     if (input.pressed('debug')) this.showDebug = !this.showDebug
+    if (input.pressed('tiles')) this.showTileset = !this.showTileset
     if (input.pressed('pause')) this.loop.paused = true
 
     this.time += dt
     this.prev = { ...this.hero }
+    this.prevCam = { ...this.cam }
 
     let dx = 0
     let dy = 0
-    if (input.down('left')) dx -= 1
-    if (input.down('right')) dx += 1
-    if (input.down('up')) dy -= 1
-    if (input.down('down')) dy += 1
+    if (!this.showTileset) {
+      if (input.down('left')) dx -= 1
+      if (input.down('right')) dx += 1
+      if (input.down('up')) dy -= 1
+      if (input.down('down')) dy += 1
+    }
     if (dx && dy) {
       dx *= Math.SQRT1_2
       dy *= Math.SQRT1_2
     }
-    this.hero.x = clamp(this.hero.x + dx * HERO_SPEED * dt, TILE, VIEW_W - TILE - 8)
-    this.hero.y = clamp(this.hero.y + dy * HERO_SPEED * dt, TILE * 2, VIEW_H - TILE - 8)
+    // Axis-separated so the hero slides along walls instead of sticking.
+    const nx = this.hero.x + dx * HERO_SPEED * dt
+    if (this.canStand(nx, this.hero.y)) this.hero.x = nx
+    const ny = this.hero.y + dy * HERO_SPEED * dt
+    if (this.canStand(this.hero.x, ny)) this.hero.y = ny
+
+    const target = this.cameraTarget()
+    const k = Math.min(1, dt * CAMERA_LAG)
+    this.cam.x += (target.x - this.cam.x) * k
+    this.cam.y += (target.y - this.cam.y) * k
 
     // Torchlight: layered sines read as an organic flicker.
     this.flicker = 1 + 0.04 * Math.sin(this.time * 9) + 0.03 * Math.sin(this.time * 23.7)
@@ -100,51 +116,59 @@ export class Game {
     input.endFrame()
   }
 
+  /**
+   * Free-roam placeholder collision: the hero's feet must rest on walkable
+   * tiles. Gets replaced by grid-based turns once the turn system lands.
+   */
+  private canStand(x: number, y: number) {
+    const feet = [
+      [x + 1, y + 5],
+      [x + 6, y + 5],
+      [x + 1, y + 7],
+      [x + 6, y + 7],
+    ]
+    return feet.every(([fx, fy]) => this.map.isOpen(Math.floor(fx / TILE), Math.floor(fy / TILE)))
+  }
+
+  /** Center on the hero, clamped so the view never leaves the map. */
+  private cameraTarget(): Vec {
+    const maxX = Math.max(0, this.map.w * TILE - VIEW_W)
+    const maxY = Math.max(0, this.map.h * TILE - VIEW_H)
+    return {
+      x: clamp(this.hero.x + 4 - VIEW_W / 2, 0, maxX),
+      y: clamp(this.hero.y + 4 - VIEW_H / 2, 0, maxY),
+    }
+  }
+
   private render(alpha: number) {
     const { ctx } = this.screen
-    const x = Math.round(lerp(this.prev.x, this.hero.x, alpha))
-    const y = Math.round(lerp(this.prev.y, this.hero.y, alpha))
+    const camX = Math.round(lerp(this.prevCam.x, this.cam.x, alpha))
+    const camY = Math.round(lerp(this.prevCam.y, this.cam.y, alpha))
+    const x = Math.round(lerp(this.prev.x, this.hero.x, alpha)) - camX
+    const y = Math.round(lerp(this.prev.y, this.hero.y, alpha)) - camY
 
-    this.drawFloor(ctx)
+    ctx.fillStyle = PALETTE.void
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
+    this.tiles.draw(ctx, camX, camY, this.time)
     this.drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x, y + (this.isMoving() ? bob(this.time) : 0))
-    this.drawTorchlight(ctx, x + 4, y + 4)
 
-    drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 8, PALETTE.flame, 2)
-    drawTextCentered(ctx, 'ARROWS / WASD TO MOVE  -  F3 DEBUG  -  P PAUSE', VIEW_W / 2, VIEW_H - 9, PALETTE.dim)
+    this.lighting.add(x + 4, y + 4, 96 * this.flicker, 1)
+    for (const t of this.tiles.visibleTorches(camX, camY)) {
+      const f = 1 + 0.06 * Math.sin(this.time * 11 + t.seed) + 0.04 * Math.sin(this.time * 27 + t.seed * 3)
+      this.lighting.add(t.x, t.y, 60 * f, 0.9)
+    }
+    this.lighting.apply(ctx)
 
-    if (this.showDebug) this.drawDebug(ctx, x, y)
+    drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
+    drawTextCentered(ctx, 'WASD MOVE  -  T TILESET  -  F3 DEBUG  -  P PAUSE', VIEW_W / 2, VIEW_H - 9, PALETTE.dim)
+
+    if (this.showTileset) this.drawTileset(ctx)
+    if (this.showDebug) this.drawDebug(ctx, x + camX, y + camY, camX, camY)
     if (this.loop.paused) this.drawPaused(ctx)
   }
 
   private isMoving() {
     return this.prev.x !== this.hero.x || this.prev.y !== this.hero.y
-  }
-
-  private drawFloor(ctx: CanvasRenderingContext2D) {
-    ctx.fillStyle = PALETTE.void
-    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
-    for (let ty = 1; ty < VIEW_H / TILE - 0.5; ty++) {
-      for (let tx = 0; tx < VIEW_W / TILE; tx++) {
-        const wall = ty === 1 || tx === 0 || tx === VIEW_W / TILE - 1 || ty >= Math.floor(VIEW_H / TILE) - 1
-        const px = tx * TILE
-        const py = ty * TILE
-        if (wall) {
-          ctx.fillStyle = PALETTE.stoneLight
-          ctx.fillRect(px, py, TILE, TILE)
-          ctx.fillStyle = PALETTE.stone
-          ctx.fillRect(px, py + TILE - 3, TILE, 3)
-          ctx.fillRect(px + ((tx + ty) % 2 ? 4 : 10), py, 1, TILE - 3)
-        } else {
-          ctx.fillStyle = (tx + ty) % 2 ? PALETTE.stone : PALETTE.stoneDark
-          ctx.fillRect(px, py, TILE, TILE)
-          // A few deterministic pebbles so the floor isn't a flat checkerboard.
-          if (hash(tx, ty) % 5 === 0) {
-            ctx.fillStyle = PALETTE.stoneLight
-            ctx.fillRect(px + (hash(ty, tx) % 12) + 2, py + (hash(tx * 3, ty) % 12) + 2, 2, 1)
-          }
-        }
-      }
-    }
   }
 
   private drawSprite(
@@ -166,26 +190,47 @@ export class Game {
     })
   }
 
-  private drawTorchlight(ctx: CanvasRenderingContext2D, cx: number, cy: number) {
-    const r = 70 * this.flicker
-    const warm = ctx.createRadialGradient(cx, cy, 0, cx, cy, r)
-    warm.addColorStop(0, 'rgba(255, 196, 120, 0.18)')
-    warm.addColorStop(1, 'rgba(255, 196, 120, 0)')
-    ctx.fillStyle = warm
-    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
+  /** Atlas viewer: every baked tile laid out on a checkerboard. */
+  private drawTileset(ctx: CanvasRenderingContext2D) {
+    const { names } = this.tileset
+    const cols = 12
+    const cell = TILE + 4
+    const w = cols * cell
+    const h = Math.ceil(names.length / cols) * cell
+    const ox = Math.round((VIEW_W - w) / 2)
+    const oy = Math.round((VIEW_H - h) / 2) + 4
 
-    const dark = ctx.createRadialGradient(cx, cy, r * 0.35, cx, cy, r * 1.6)
-    dark.addColorStop(0, 'rgba(13, 11, 20, 0)')
-    dark.addColorStop(1, 'rgba(13, 11, 20, 0.85)')
-    ctx.fillStyle = dark
+    ctx.fillStyle = 'rgba(13, 11, 20, 0.9)'
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
+    drawTextCentered(ctx, `TILESET - ${names.length} TILES`, VIEW_W / 2, oy - 14, PALETTE.ember)
+    names.forEach((name, i) => {
+      const x = ox + (i % cols) * cell + 2
+      const y = oy + Math.floor(i / cols) * cell + 2
+      for (let cy = 0; cy < TILE; cy += 4) {
+        for (let cx = 0; cx < TILE; cx += 4) {
+          ctx.fillStyle = (cx + cy) % 8 ? PALETTE.stoneDark : PALETTE.stone
+          ctx.fillRect(x + cx, y + cy, 4, 4)
+        }
+      }
+      this.tileset.draw(ctx, name, x, y)
+    })
+    drawTextCentered(ctx, 'T TO CLOSE', VIEW_W / 2, oy + h + 4, PALETTE.dim)
   }
 
-  private drawDebug(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  private drawDebug(ctx: CanvasRenderingContext2D, x: number, y: number, camX: number, camY: number) {
     const { fps, ups } = this.loop.stats
-    const lines = [`FPS ${fps}`, `UPS ${ups}`, `POS ${x},${y}`, `SCALE ${this.screen.scale}X`]
+    const tx = Math.floor((x + 4) / TILE)
+    const ty = Math.floor((y + 4) / TILE)
+    const lines = [
+      `FPS ${fps}`,
+      `UPS ${ups}`,
+      `POS ${x},${y}`,
+      `TILE ${tx},${ty}`,
+      `CAM ${camX},${camY}`,
+      `SCALE ${this.screen.scale}X`,
+    ]
     ctx.fillStyle = 'rgba(13, 11, 20, 0.8)'
-    ctx.fillRect(2, 2, 46, lines.length * 7 + 3)
+    ctx.fillRect(2, 2, 50, lines.length * 7 + 3)
     lines.forEach((line, i) => drawText(ctx, line, 4, 4 + i * 7, PALETTE.bone))
   }
 
@@ -215,22 +260,7 @@ export class Game {
   }
 }
 
-function lerp(a: number, b: number, t: number) {
-  return a + (b - a) * t
-}
-
-function clamp(v: number, min: number, max: number) {
-  return Math.max(min, Math.min(max, v))
-}
-
 /** One-pixel walk bob, two steps per cycle. */
 function bob(t: number) {
   return Math.sin(t * 14) > 0 ? -1 : 0
-}
-
-/** Cheap deterministic integer hash for decoration placement. */
-function hash(a: number, b: number) {
-  let h = (a * 374761393 + b * 668265263) | 0
-  h = (h ^ (h >>> 13)) * 1274126177
-  return Math.abs(h ^ (h >>> 16))
 }

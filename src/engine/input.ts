@@ -1,5 +1,5 @@
 /** Keyboard state: `down` = held right now, `pressed` = went down this update. */
-export type Action = 'up' | 'down' | 'left' | 'right' | 'debug' | 'pause'
+export type Action = 'up' | 'down' | 'left' | 'right' | 'debug' | 'pause' | 'tiles'
 
 const BINDINGS: Record<string, Action> = {
   ArrowUp: 'up',
@@ -14,6 +14,7 @@ const BINDINGS: Record<string, Action> = {
   Backquote: 'debug',
   KeyP: 'pause',
   Escape: 'pause',
+  KeyT: 'tiles',
 }
 
 export class Input {

@@ -8,7 +8,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 ## Features
 
 - [x] Vite + TypeScript scaffold with a fixed-timestep game loop — 60 updates/s with render interpolation, integer-scaled pixel-perfect canvas, keyboard input, bitmap font, F3 debug overlay and auto-pause on blur
-- [ ] Tile renderer and pixel-art tileset
+- [x] Tile renderer and pixel-art tileset — 33 tiles painted in code into one atlas (flagstone floors, brick walls with 3/4 autotiling, doors, stairs, animated torches, bones), viewport culling, smooth follow camera and a light-mask pass with flickering torchlight
 - [ ] BSP dungeon generation
 - [ ] Player movement, collision and turn system
 - [ ] Shadowcasting FOV and fog of war
@@ -25,6 +25,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 | Key | Action |
 |---|---|
 | Arrows / WASD | Move |
+| T | Toggle tileset viewer |
 | F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, scale) |
 | P / Esc | Pause |
 
