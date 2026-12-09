@@ -7,8 +7,8 @@ import { Lighting } from './gfx/lighting'
 import { TileRenderer } from './gfx/renderer'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
-import { demoMap } from './world/demo'
-import type { TileMap } from './world/tilemap'
+import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
+import { T } from './world/tilemap'
 
 const HERO_SPEED = 72 // px per second
 const CAMERA_LAG = 8 // higher = snappier follow
@@ -44,23 +44,22 @@ export class Game {
   private readonly tileset = new Tileset()
   private readonly tiles = new TileRenderer(this.tileset)
   private readonly lighting = new Lighting()
-  private readonly map: TileMap = demoMap()
+  private dungeon: Dungeon = generateDungeon(seedFromUrl() ?? randomSeed())
 
   // Previous and current simulation state, interpolated on render.
-  private prev: Vec = { x: 7 * TILE + 4, y: 3 * TILE + 4 }
-  private hero: Vec = { ...this.prev }
+  private prev: Vec = { x: 0, y: 0 }
+  private hero: Vec = { x: 0, y: 0 }
   private prevCam: Vec = { x: 0, y: 0 }
   private cam: Vec = { x: 0, y: 0 }
   private time = 0
   private flicker = 1
   private showDebug = false
   private showTileset = false
+  private showMap = false
 
   constructor(parent: HTMLElement) {
     this.screen = new Screen(parent)
-    this.tiles.setMap(this.map)
-    this.cam = this.cameraTarget()
-    this.prevCam = { ...this.cam }
+    this.enterDungeon(this.dungeon)
     this.loop = new GameLoop({
       update: (dt) => this.update(dt),
       render: (alpha) => this.render(alpha),
@@ -77,10 +76,28 @@ export class Game {
     this.loop.start()
   }
 
+  private get map() {
+    return this.dungeon.map
+  }
+
+  /** Bake a freshly generated floor, drop the hero in and snap the camera. */
+  private enterDungeon(dungeon: Dungeon) {
+    this.dungeon = dungeon
+    this.tiles.setMap(dungeon.map)
+    this.hero = { x: dungeon.start.x * TILE + 4, y: dungeon.start.y * TILE + 4 }
+    this.prev = { ...this.hero }
+    this.cam = this.cameraTarget()
+    this.prevCam = { ...this.cam }
+    // Shareable: the URL hash always holds the current seed.
+    history.replaceState(null, '', `#${seedLabel(dungeon.seed)}`)
+  }
+
   private update(dt: number) {
     const { input } = this
     if (input.pressed('debug')) this.showDebug = !this.showDebug
     if (input.pressed('tiles')) this.showTileset = !this.showTileset
+    if (input.pressed('map')) this.showMap = !this.showMap
+    if (input.pressed('regen')) this.enterDungeon(generateDungeon(randomSeed()))
     if (input.pressed('pause')) this.loop.paused = true
 
     this.time += dt
@@ -89,7 +106,7 @@ export class Game {
 
     let dx = 0
     let dy = 0
-    if (!this.showTileset) {
+    if (!this.showTileset && !this.showMap) {
       if (input.down('left')) dx -= 1
       if (input.down('right')) dx += 1
       if (input.down('up')) dy -= 1
@@ -160,8 +177,9 @@ export class Game {
     this.lighting.apply(ctx)
 
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
-    drawTextCentered(ctx, 'WASD MOVE  -  T TILESET  -  F3 DEBUG  -  P PAUSE', VIEW_W / 2, VIEW_H - 9, PALETTE.dim)
+    drawTextCentered(ctx, 'WASD MOVE  -  M MAP  -  N NEW DUNGEON  -  T TILES  -  P PAUSE', VIEW_W / 2, VIEW_H - 9, PALETTE.dim)
 
+    if (this.showMap) this.drawMinimap(ctx, x + camX, y + camY)
     if (this.showTileset) this.drawTileset(ctx)
     if (this.showDebug) this.drawDebug(ctx, x + camX, y + camY, camX, camY)
     if (this.loop.paused) this.drawPaused(ctx)
@@ -188,6 +206,60 @@ export class Game {
         ctx.fillRect(x + sx, y + sy, 1, 1)
       }
     })
+  }
+
+  /**
+   * Whole-floor overview at 2px per tile, with the BSP leaves outlined so the
+   * partition that shaped the dungeon is visible.
+   */
+  private drawMinimap(ctx: CanvasRenderingContext2D, heroX: number, heroY: number) {
+    const { map, leaves, rooms, seed } = this.dungeon
+    const s = 2
+    const w = map.w * s
+    const h = map.h * s
+    const ox = Math.round((VIEW_W - w) / 2)
+    const oy = Math.round((VIEW_H - h) / 2) + 3
+
+    ctx.fillStyle = 'rgba(13, 11, 20, 0.92)'
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
+    drawTextCentered(ctx, `SEED ${seedLabel(seed)}  -  ${rooms.length} ROOMS`, VIEW_W / 2, oy - 10, PALETTE.ember)
+
+    ctx.fillStyle = PALETTE.stoneDark
+    for (const leaf of leaves) {
+      ctx.fillRect(ox + leaf.x * s, oy + leaf.y * s, leaf.w * s, 1)
+      ctx.fillRect(ox + leaf.x * s, oy + leaf.y * s, 1, leaf.h * s)
+    }
+    ctx.fillRect(ox + w, oy, 1, h)
+    ctx.fillRect(ox, oy + h, w + 1, 1)
+
+    const colors: Partial<Record<number, string>> = {
+      [T.Floor]: PALETTE.iron,
+      [T.Wall]: PALETTE.stoneEdge,
+      [T.Door]: PALETTE.woodLight,
+      [T.Stairs]: PALETTE.flame,
+    }
+    for (let ty = 0; ty < map.h; ty++) {
+      for (let tx = 0; tx < map.w; tx++) {
+        const color = colors[map.get(tx, ty)]
+        if (!color) continue
+        ctx.fillStyle = color
+        ctx.fillRect(ox + tx * s, oy + ty * s, s, s)
+      }
+    }
+
+    // Stairs pulse, hero blinks.
+    const { stairs } = this.dungeon
+    if (Math.sin(this.time * 6) > 0) {
+      ctx.fillStyle = PALETTE.flame
+      ctx.fillRect(ox + stairs.x * s - 1, oy + stairs.y * s - 1, s + 2, s + 2)
+    }
+    if (Math.sin(this.time * 10) > -0.3) {
+      ctx.fillStyle = PALETTE.blood
+      const hx = Math.floor((heroX + 4) / TILE)
+      const hy = Math.floor((heroY + 4) / TILE)
+      ctx.fillRect(ox + hx * s - 1, oy + hy * s - 1, s + 2, s + 2)
+    }
+    drawTextCentered(ctx, 'M TO CLOSE  -  N NEW DUNGEON', VIEW_W / 2, oy + h + 5, PALETTE.dim)
   }
 
   /** Atlas viewer: every baked tile laid out on a checkerboard. */
@@ -227,10 +299,11 @@ export class Game {
       `POS ${x},${y}`,
       `TILE ${tx},${ty}`,
       `CAM ${camX},${camY}`,
+      `SEED ${seedLabel(this.dungeon.seed)}`,
       `SCALE ${this.screen.scale}X`,
     ]
     ctx.fillStyle = 'rgba(13, 11, 20, 0.8)'
-    ctx.fillRect(2, 2, 50, lines.length * 7 + 3)
+    ctx.fillRect(2, 2, 54, lines.length * 7 + 3)
     lines.forEach((line, i) => drawText(ctx, line, 4, 4 + i * 7, PALETTE.bone))
   }
 
@@ -263,4 +336,15 @@ export class Game {
 /** One-pixel walk bob, two steps per cycle. */
 function bob(t: number) {
   return Math.sin(t * 14) > 0 ? -1 : 0
+}
+
+/** Seeds are shown (and shared in the URL) as 8 uppercase hex digits. */
+function seedLabel(seed: number) {
+  return seed.toString(16).toUpperCase().padStart(8, '0')
+}
+
+/** `#1A2B3C4D` in the URL replays that exact dungeon. */
+function seedFromUrl() {
+  const m = /^#([0-9a-f]{1,8})$/i.exec(location.hash)
+  return m ? parseInt(m[1], 16) >>> 0 : null
 }

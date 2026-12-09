@@ -9,7 +9,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 
 - [x] Vite + TypeScript scaffold with a fixed-timestep game loop — 60 updates/s with render interpolation, integer-scaled pixel-perfect canvas, keyboard input, bitmap font, F3 debug overlay and auto-pause on blur
 - [x] Tile renderer and pixel-art tileset — 33 tiles painted in code into one atlas (flagstone floors, brick walls with 3/4 autotiling, doors, stairs, animated torches, bones), viewport culling, smooth follow camera and a light-mask pass with flickering torchlight
-- [ ] BSP dungeon generation
+- [x] BSP dungeon generation — seeded binary space partitioning into leaves, one room per leaf, nearest-pair L-corridors up the tree plus a few loops, auto walls, doors on chokepoints and stairs in the farthest room; shareable seeds in the URL hash (`#1A2B3C4D`) and an M minimap that shows the BSP partition
 - [ ] Player movement, collision and turn system
 - [ ] Shadowcasting FOV and fog of war
 - [ ] Enemies with chase AI
@@ -25,8 +25,10 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 | Key | Action |
 |---|---|
 | Arrows / WASD | Move |
+| M | Toggle floor minimap |
+| N | Generate a new dungeon |
 | T | Toggle tileset viewer |
-| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, scale) |
+| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, seed, scale) |
 | P / Esc | Pause |
 
 ## Stack
