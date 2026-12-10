@@ -1,4 +1,4 @@
-import { drawText, drawTextCentered } from './engine/font'
+import { drawText, drawTextCentered, textWidth } from './engine/font'
 import { GameLoop } from './engine/loop'
 import { Input } from './engine/input'
 import { clamp, lerp } from './engine/math'
@@ -8,10 +8,23 @@ import { TileRenderer } from './gfx/renderer'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
 import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
+import { Hero, type Intent } from './world/hero'
 import { T } from './world/tilemap'
+import { TurnScheduler } from './world/turns'
 
-const HERO_SPEED = 72 // px per second
 const CAMERA_LAG = 8 // higher = snappier follow
+const STEP_TIME = 0.1 // seconds to slide one tile
+const BUMP_TIME = 0.14 // seconds for the wall-bump nudge
+const REPEAT_DELAY = 0.2 // hold a key this long and the hero keeps walking
+const WAIT_FX_TIME = 0.7
+// The 8×8 hero sits inside its 16×16 tile, feet a little below center.
+const SPRITE_X = 4
+const SPRITE_Y = 5
+
+/** Tween currently playing on the hero sprite. Logic is already resolved. */
+type HeroAnim =
+  | { kind: 'step'; fromX: number; fromY: number; t: number }
+  | { kind: 'bump'; dx: number; dy: number; t: number }
 
 // 8×8 placeholder hero: a hooded wanderer. '.' transparent, letters index COLORS.
 const HERO_SPRITE = [
@@ -46,9 +59,17 @@ export class Game {
   private readonly lighting = new Lighting()
   private dungeon: Dungeon = generateDungeon(seedFromUrl() ?? randomSeed())
 
-  // Previous and current simulation state, interpolated on render.
+  private readonly turns = new TurnScheduler()
+  private hero!: Hero
+  private anim: HeroAnim | null = null
+  private buffered: Intent | null = null
+  private holdTime = 0
+  private holdBlocked = false
+  private waitFx = 0
+
+  // Previous and current pixel state, interpolated on render.
   private prev: Vec = { x: 0, y: 0 }
-  private hero: Vec = { x: 0, y: 0 }
+  private heroPx: Vec = { x: 0, y: 0 }
   private prevCam: Vec = { x: 0, y: 0 }
   private cam: Vec = { x: 0, y: 0 }
   private time = 0
@@ -84,8 +105,14 @@ export class Game {
   private enterDungeon(dungeon: Dungeon) {
     this.dungeon = dungeon
     this.tiles.setMap(dungeon.map)
-    this.hero = { x: dungeon.start.x * TILE + 4, y: dungeon.start.y * TILE + 4 }
-    this.prev = { ...this.hero }
+    this.hero = new Hero(dungeon.map, dungeon.start.x, dungeon.start.y)
+    this.turns.clear()
+    this.turns.add(this.hero)
+    this.anim = null
+    this.buffered = null
+    this.waitFx = 0
+    this.heroPx = { x: this.hero.x * TILE, y: this.hero.y * TILE }
+    this.prev = { ...this.heroPx }
     this.cam = this.cameraTarget()
     this.prevCam = { ...this.cam }
     // Shareable: the URL hash always holds the current seed.
@@ -101,26 +128,27 @@ export class Game {
     if (input.pressed('pause')) this.loop.paused = true
 
     this.time += dt
-    this.prev = { ...this.hero }
+    this.prev = { ...this.heroPx }
     this.prevCam = { ...this.cam }
 
-    let dx = 0
-    let dy = 0
-    if (!this.showTileset && !this.showMap) {
-      if (input.down('left')) dx -= 1
-      if (input.down('right')) dx += 1
-      if (input.down('up')) dy -= 1
-      if (input.down('down')) dy += 1
+    if (!this.showTileset && !this.showMap) this.readIntent(dt)
+
+    // Hand the plan to the hero only once the previous tween has landed, so
+    // the sprite never lags behind the simulation by more than one step.
+    if (!this.anim && this.buffered) {
+      this.hero.plan(this.buffered)
+      this.buffered = null
     }
-    if (dx && dy) {
-      dx *= Math.SQRT1_2
-      dy *= Math.SQRT1_2
+    this.turns.process()
+    for (const e of this.hero.takeEvents()) {
+      if (e.kind === 'step') this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
+      else if (e.kind === 'bump') {
+        this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
+        this.holdBlocked = true // don't keep head-butting the wall while held
+      } else this.waitFx = WAIT_FX_TIME
     }
-    // Axis-separated so the hero slides along walls instead of sticking.
-    const nx = this.hero.x + dx * HERO_SPEED * dt
-    if (this.canStand(nx, this.hero.y)) this.hero.x = nx
-    const ny = this.hero.y + dy * HERO_SPEED * dt
-    if (this.canStand(this.hero.x, ny)) this.hero.y = ny
+    this.waitFx = Math.max(0, this.waitFx - dt)
+    this.heroPx = this.animate(dt)
 
     const target = this.cameraTarget()
     const k = Math.min(1, dt * CAMERA_LAG)
@@ -134,17 +162,51 @@ export class Game {
   }
 
   /**
-   * Free-roam placeholder collision: the hero's feet must rest on walkable
-   * tiles. Gets replaced by grid-based turns once the turn system lands.
+   * Turn keys into at most one buffered intent. A fresh press always wins (and
+   * can be queued mid-tween, so fast tapping feels responsive); holding a key
+   * past `REPEAT_DELAY` keeps walking one tile per tween.
    */
-  private canStand(x: number, y: number) {
-    const feet = [
-      [x + 1, y + 5],
-      [x + 6, y + 5],
-      [x + 1, y + 7],
-      [x + 6, y + 7],
-    ]
-    return feet.every(([fx, fy]) => this.map.isOpen(Math.floor(fx / TILE), Math.floor(fy / TILE)))
+  private readIntent(dt: number) {
+    const { input } = this
+    const fresh = directionOf((a) => input.pressed(a)) ?? (input.pressed('wait') ? WAIT : null)
+    if (fresh) {
+      this.buffered = fresh
+      this.holdTime = 0
+      this.holdBlocked = false
+      return
+    }
+
+    const held = directionOf((a) => input.down(a)) ?? (input.down('wait') ? WAIT : null)
+    if (!held) {
+      this.holdTime = 0
+      this.holdBlocked = false
+      return
+    }
+    this.holdTime += dt
+    if (this.holdTime >= REPEAT_DELAY && !this.holdBlocked && !this.buffered && !this.anim && !this.hero.hasPlan) {
+      this.buffered = held
+    }
+  }
+
+  /** Advance the hero tween and return the sprite's pixel position. */
+  private animate(dt: number): Vec {
+    const tx = this.hero.x * TILE
+    const ty = this.hero.y * TILE
+    const a = this.anim
+    if (!a) return { x: tx, y: ty }
+
+    if (a.kind === 'step') {
+      a.t = Math.min(1, a.t + dt / STEP_TIME)
+      if (a.t >= 1) this.anim = null
+      const k = easeOutQuad(a.t)
+      return { x: lerp(a.fromX * TILE, tx, k), y: lerp(a.fromY * TILE, ty, k) }
+    }
+
+    // Bump: lunge 3px toward the wall and spring back.
+    a.t = Math.min(1, a.t + dt / BUMP_TIME)
+    if (a.t >= 1) this.anim = null
+    const push = Math.sin(a.t * Math.PI) * 3
+    return { x: tx + a.dx * push, y: ty + a.dy * push }
   }
 
   /** Center on the hero, clamped so the view never leaves the map. */
@@ -152,8 +214,8 @@ export class Game {
     const maxX = Math.max(0, this.map.w * TILE - VIEW_W)
     const maxY = Math.max(0, this.map.h * TILE - VIEW_H)
     return {
-      x: clamp(this.hero.x + 4 - VIEW_W / 2, 0, maxX),
-      y: clamp(this.hero.y + 4 - VIEW_H / 2, 0, maxY),
+      x: clamp(this.heroPx.x + TILE / 2 - VIEW_W / 2, 0, maxX),
+      y: clamp(this.heroPx.y + TILE / 2 - VIEW_H / 2, 0, maxY),
     }
   }
 
@@ -161,32 +223,73 @@ export class Game {
     const { ctx } = this.screen
     const camX = Math.round(lerp(this.prevCam.x, this.cam.x, alpha))
     const camY = Math.round(lerp(this.prevCam.y, this.cam.y, alpha))
-    const x = Math.round(lerp(this.prev.x, this.hero.x, alpha)) - camX
-    const y = Math.round(lerp(this.prev.y, this.hero.y, alpha)) - camY
+    // Tile-space top-left of the hero, in screen pixels.
+    const x = Math.round(lerp(this.prev.x, this.heroPx.x, alpha)) - camX
+    const y = Math.round(lerp(this.prev.y, this.heroPx.y, alpha)) - camY
+    const hop = this.anim?.kind === 'step' && Math.sin(this.anim.t * Math.PI) > 0.5 ? -1 : 0
 
     ctx.fillStyle = PALETTE.void
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
     this.tiles.draw(ctx, camX, camY, this.time)
-    this.drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x, y + (this.isMoving() ? bob(this.time) : 0))
+    if (this.awaitingInput()) this.drawTurnCursor(ctx, x, y)
+    this.drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y + hop, this.hero.facing < 0)
 
-    this.lighting.add(x + 4, y + 4, 96 * this.flicker, 1)
+    this.lighting.add(x + TILE / 2, y + TILE / 2, 96 * this.flicker, 1)
     for (const t of this.tiles.visibleTorches(camX, camY)) {
       const f = 1 + 0.06 * Math.sin(this.time * 11 + t.seed) + 0.04 * Math.sin(this.time * 27 + t.seed * 3)
       this.lighting.add(t.x, t.y, 60 * f, 0.9)
     }
     this.lighting.apply(ctx)
 
+    if (this.waitFx > 0) this.drawWaitFx(ctx, x, y)
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
-    drawTextCentered(ctx, 'WASD MOVE  -  M MAP  -  N NEW DUNGEON  -  T TILES  -  P PAUSE', VIEW_W / 2, VIEW_H - 9, PALETTE.dim)
+    const turn = `TURN ${this.turns.tick}`
+    drawText(ctx, turn, VIEW_W - textWidth(turn) - 4, 4, PALETTE.ember)
+    drawTextCentered(
+      ctx,
+      'WASD STEP  -  SPACE WAIT  -  M MAP  -  N NEW  -  T TILES  -  P PAUSE',
+      VIEW_W / 2,
+      VIEW_H - 9,
+      PALETTE.dim,
+    )
 
-    if (this.showMap) this.drawMinimap(ctx, x + camX, y + camY)
+    if (this.showMap) this.drawMinimap(ctx)
     if (this.showTileset) this.drawTileset(ctx)
     if (this.showDebug) this.drawDebug(ctx, x + camX, y + camY, camX, camY)
     if (this.loop.paused) this.drawPaused(ctx)
   }
 
-  private isMoving() {
-    return this.prev.x !== this.hero.x || this.prev.y !== this.hero.y
+  /** The hero is idle and the scheduler is waiting on the player. */
+  private awaitingInput() {
+    return !this.anim && !this.buffered && !this.hero.hasPlan
+  }
+
+  /** Four pulsing corner ticks around the hero's tile: "your move". */
+  private drawTurnCursor(ctx: CanvasRenderingContext2D, x: number, y: number) {
+    const inset = Math.sin(this.time * 5) > 0 ? 0 : 1
+    const a = inset
+    const b = TILE - 1 - inset
+    ctx.fillStyle = PALETTE.ember
+    ctx.globalAlpha = 0.55
+    for (const [cx, cy, sx, sy] of [
+      [a, a, 1, 1],
+      [b, a, -1, 1],
+      [a, b, 1, -1],
+      [b, b, -1, -1],
+    ]) {
+      ctx.fillRect(x + cx, y + cy, 1, 1)
+      ctx.fillRect(x + cx + sx, y + cy, 1, 1)
+      ctx.fillRect(x + cx, y + cy + sy, 1, 1)
+    }
+    ctx.globalAlpha = 1
+  }
+
+  /** Waiting a turn: a little "Z" drifts up and fades out. */
+  private drawWaitFx(ctx: CanvasRenderingContext2D, x: number, y: number) {
+    const t = 1 - this.waitFx / WAIT_FX_TIME
+    ctx.globalAlpha = 1 - t
+    drawText(ctx, 'Z', x + 11 + Math.round(Math.sin(t * 6)), y + 2 - Math.round(t * 8), PALETTE.bone)
+    ctx.globalAlpha = 1
   }
 
   private drawSprite(
@@ -195,15 +298,17 @@ export class Game {
     colors: Record<string, string>,
     x: number,
     y: number,
+    flip = false,
   ) {
+    const w = sprite[0].length
     ctx.fillStyle = 'rgba(0,0,0,0.35)'
-    ctx.fillRect(x + 1, y + sprite.length, sprite[0].length - 2, 1)
+    ctx.fillRect(x + 1, y + sprite.length, w - 2, 1)
     sprite.forEach((row, sy) => {
       for (let sx = 0; sx < row.length; sx++) {
         const color = colors[row[sx]]
         if (!color) continue
         ctx.fillStyle = color
-        ctx.fillRect(x + sx, y + sy, 1, 1)
+        ctx.fillRect(x + (flip ? w - 1 - sx : sx), y + sy, 1, 1)
       }
     })
   }
@@ -212,7 +317,7 @@ export class Game {
    * Whole-floor overview at 2px per tile, with the BSP leaves outlined so the
    * partition that shaped the dungeon is visible.
    */
-  private drawMinimap(ctx: CanvasRenderingContext2D, heroX: number, heroY: number) {
+  private drawMinimap(ctx: CanvasRenderingContext2D) {
     const { map, leaves, rooms, seed } = this.dungeon
     const s = 2
     const w = map.w * s
@@ -255,9 +360,7 @@ export class Game {
     }
     if (Math.sin(this.time * 10) > -0.3) {
       ctx.fillStyle = PALETTE.blood
-      const hx = Math.floor((heroX + 4) / TILE)
-      const hy = Math.floor((heroY + 4) / TILE)
-      ctx.fillRect(ox + hx * s - 1, oy + hy * s - 1, s + 2, s + 2)
+      ctx.fillRect(ox + this.hero.x * s - 1, oy + this.hero.y * s - 1, s + 2, s + 2)
     }
     drawTextCentered(ctx, 'M TO CLOSE  -  N NEW DUNGEON', VIEW_W / 2, oy + h + 5, PALETTE.dim)
   }
@@ -291,19 +394,21 @@ export class Game {
 
   private drawDebug(ctx: CanvasRenderingContext2D, x: number, y: number, camX: number, camY: number) {
     const { fps, ups } = this.loop.stats
-    const tx = Math.floor((x + 4) / TILE)
-    const ty = Math.floor((y + 4) / TILE)
+    const { hero } = this
     const lines = [
       `FPS ${fps}`,
       `UPS ${ups}`,
       `POS ${x},${y}`,
-      `TILE ${tx},${ty}`,
+      `TILE ${hero.x},${hero.y}`,
       `CAM ${camX},${camY}`,
+      `TURN ${this.turns.tick}`,
+      `ENERGY ${hero.energy}`,
+      `STEPS ${hero.steps}  BUMPS ${hero.bumps}`,
       `SEED ${seedLabel(this.dungeon.seed)}`,
       `SCALE ${this.screen.scale}X`,
     ]
     ctx.fillStyle = 'rgba(13, 11, 20, 0.8)'
-    ctx.fillRect(2, 2, 54, lines.length * 7 + 3)
+    ctx.fillRect(2, 2, 74, lines.length * 7 + 3)
     lines.forEach((line, i) => drawText(ctx, line, 4, 4 + i * 7, PALETTE.bone))
   }
 
@@ -333,9 +438,19 @@ export class Game {
   }
 }
 
-/** One-pixel walk bob, two steps per cycle. */
-function bob(t: number) {
-  return Math.sin(t * 14) > 0 ? -1 : 0
+const WAIT: Intent = { kind: 'wait' }
+
+/** First direction among the four that `test` reports, as a move intent. */
+function directionOf(test: (a: 'up' | 'down' | 'left' | 'right') => boolean): Intent | null {
+  if (test('up')) return { kind: 'move', dx: 0, dy: -1 }
+  if (test('down')) return { kind: 'move', dx: 0, dy: 1 }
+  if (test('left')) return { kind: 'move', dx: -1, dy: 0 }
+  if (test('right')) return { kind: 'move', dx: 1, dy: 0 }
+  return null
+}
+
+function easeOutQuad(t: number) {
+  return 1 - (1 - t) * (1 - t)
 }
 
 /** Seeds are shown (and shared in the URL) as 8 uppercase hex digits. */
