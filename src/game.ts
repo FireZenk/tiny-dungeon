@@ -3,11 +3,13 @@ import { GameLoop } from './engine/loop'
 import { Input } from './engine/input'
 import { clamp, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
+import { Fog } from './gfx/fog'
 import { Lighting } from './gfx/lighting'
 import { TileRenderer } from './gfx/renderer'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
 import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
+import { Vision } from './world/fov'
 import { Hero, type Intent } from './world/hero'
 import { T } from './world/tilemap'
 import { TurnScheduler } from './world/turns'
@@ -17,6 +19,7 @@ const STEP_TIME = 0.1 // seconds to slide one tile
 const BUMP_TIME = 0.14 // seconds for the wall-bump nudge
 const REPEAT_DELAY = 0.2 // hold a key this long and the hero keeps walking
 const WAIT_FX_TIME = 0.7
+const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
 // The 8×8 hero sits inside its 16×16 tile, feet a little below center.
 const SPRITE_X = 4
 const SPRITE_Y = 5
@@ -57,10 +60,12 @@ export class Game {
   private readonly tileset = new Tileset()
   private readonly tiles = new TileRenderer(this.tileset)
   private readonly lighting = new Lighting()
+  private readonly fog = new Fog()
   private dungeon: Dungeon = generateDungeon(seedFromUrl() ?? randomSeed())
 
   private readonly turns = new TurnScheduler()
   private hero!: Hero
+  private vision!: Vision
   private anim: HeroAnim | null = null
   private buffered: Intent | null = null
   private holdTime = 0
@@ -77,6 +82,7 @@ export class Game {
   private showDebug = false
   private showTileset = false
   private showMap = false
+  private revealed = false // cheat: no fog, full minimap
 
   constructor(parent: HTMLElement) {
     this.screen = new Screen(parent)
@@ -106,6 +112,9 @@ export class Game {
     this.dungeon = dungeon
     this.tiles.setMap(dungeon.map)
     this.hero = new Hero(dungeon.map, dungeon.start.x, dungeon.start.y)
+    this.vision = new Vision(dungeon.map, SIGHT_RADIUS)
+    this.vision.look(this.hero.x, this.hero.y)
+    this.fog.reset(this.vision)
     this.turns.clear()
     this.turns.add(this.hero)
     this.anim = null
@@ -124,6 +133,7 @@ export class Game {
     if (input.pressed('debug')) this.showDebug = !this.showDebug
     if (input.pressed('tiles')) this.showTileset = !this.showTileset
     if (input.pressed('map')) this.showMap = !this.showMap
+    if (input.pressed('fog')) this.revealed = !this.revealed
     if (input.pressed('regen')) this.enterDungeon(generateDungeon(randomSeed()))
     if (input.pressed('pause')) this.loop.paused = true
 
@@ -141,14 +151,17 @@ export class Game {
     }
     this.turns.process()
     for (const e of this.hero.takeEvents()) {
-      if (e.kind === 'step') this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
-      else if (e.kind === 'bump') {
+      if (e.kind === 'step') {
+        this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
+        this.vision.look(this.hero.x, this.hero.y)
+      } else if (e.kind === 'bump') {
         this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
         this.holdBlocked = true // don't keep head-butting the wall while held
       } else this.waitFx = WAIT_FX_TIME
     }
     this.waitFx = Math.max(0, this.waitFx - dt)
     this.heroPx = this.animate(dt)
+    this.fog.update(dt)
 
     const target = this.cameraTarget()
     const k = Math.min(1, dt * CAMERA_LAG)
@@ -230,16 +243,20 @@ export class Game {
 
     ctx.fillStyle = PALETTE.void
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
-    this.tiles.draw(ctx, camX, camY, this.time)
+    this.tiles.draw(ctx, camX, camY, this.time, this.revealed ? null : this.vision)
     if (this.awaitingInput()) this.drawTurnCursor(ctx, x, y)
     this.drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y + hop, this.hero.facing < 0)
 
     this.lighting.add(x + TILE / 2, y + TILE / 2, 96 * this.flicker, 1)
     for (const t of this.tiles.visibleTorches(camX, camY)) {
+      // A torch only casts light while the hero can see it.
+      const lit = this.revealed ? 1 : this.fog.litAt(t.tx, t.ty)
+      if (lit === 0) continue
       const f = 1 + 0.06 * Math.sin(this.time * 11 + t.seed) + 0.04 * Math.sin(this.time * 27 + t.seed * 3)
-      this.lighting.add(t.x, t.y, 60 * f, 0.9)
+      this.lighting.add(t.x, t.y, 60 * f, 0.9 * lit)
     }
     this.lighting.apply(ctx)
+    if (!this.revealed) this.fog.draw(ctx, camX, camY)
 
     if (this.waitFx > 0) this.drawWaitFx(ctx, x, y)
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
@@ -314,11 +331,13 @@ export class Game {
   }
 
   /**
-   * Whole-floor overview at 2px per tile, with the BSP leaves outlined so the
-   * partition that shaped the dungeon is visible.
+   * Floor overview at 2px per tile: explored ground only, with what's in sight
+   * picked out brighter. Revealed, it shows the whole floor and outlines the BSP
+   * leaves that shaped it.
    */
   private drawMinimap(ctx: CanvasRenderingContext2D) {
     const { map, leaves, rooms, seed } = this.dungeon
+    const { vision, revealed } = this
     const s = 2
     const w = map.w * s
     const h = map.h * s
@@ -327,13 +346,16 @@ export class Game {
 
     ctx.fillStyle = 'rgba(13, 11, 20, 0.92)'
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
-    drawTextCentered(ctx, `SEED ${seedLabel(seed)}  -  ${rooms.length} ROOMS`, VIEW_W / 2, oy - 10, PALETTE.ember)
+    const summary = revealed ? `${rooms.length} ROOMS` : `${Math.floor(vision.progress * 100)}% EXPLORED`
+    drawTextCentered(ctx, `SEED ${seedLabel(seed)}  -  ${summary}`, VIEW_W / 2, oy - 10, PALETTE.ember)
 
     ctx.fillStyle = PALETTE.stoneDark
-    for (const leaf of leaves) {
+    for (const leaf of revealed ? leaves : []) {
       ctx.fillRect(ox + leaf.x * s, oy + leaf.y * s, leaf.w * s, 1)
       ctx.fillRect(ox + leaf.x * s, oy + leaf.y * s, 1, leaf.h * s)
     }
+    ctx.fillRect(ox, oy, w, 1)
+    ctx.fillRect(ox, oy, 1, h)
     ctx.fillRect(ox + w, oy, 1, h)
     ctx.fillRect(ox, oy + h, w + 1, 1)
 
@@ -346,15 +368,18 @@ export class Game {
     for (let ty = 0; ty < map.h; ty++) {
       for (let tx = 0; tx < map.w; tx++) {
         const color = colors[map.get(tx, ty)]
-        if (!color) continue
+        if (!color || !(revealed || vision.knows(tx, ty))) continue
+        ctx.globalAlpha = revealed || vision.sees(tx, ty) ? 1 : 0.55
         ctx.fillStyle = color
         ctx.fillRect(ox + tx * s, oy + ty * s, s, s)
       }
     }
 
-    // Stairs pulse, hero blinks.
+    ctx.globalAlpha = 1
+
+    // Stairs pulse (once found), hero blinks.
     const { stairs } = this.dungeon
-    if (Math.sin(this.time * 6) > 0) {
+    if ((revealed || vision.knows(stairs.x, stairs.y)) && Math.sin(this.time * 6) > 0) {
       ctx.fillStyle = PALETTE.flame
       ctx.fillRect(ox + stairs.x * s - 1, oy + stairs.y * s - 1, s + 2, s + 2)
     }
@@ -362,7 +387,7 @@ export class Game {
       ctx.fillStyle = PALETTE.blood
       ctx.fillRect(ox + this.hero.x * s - 1, oy + this.hero.y * s - 1, s + 2, s + 2)
     }
-    drawTextCentered(ctx, 'M TO CLOSE  -  N NEW DUNGEON', VIEW_W / 2, oy + h + 5, PALETTE.dim)
+    drawTextCentered(ctx, 'M TO CLOSE  -  V TOGGLE FOG  -  N NEW DUNGEON', VIEW_W / 2, oy + h + 5, PALETTE.dim)
   }
 
   /** Atlas viewer: every baked tile laid out on a checkerboard. */
@@ -405,6 +430,7 @@ export class Game {
       `ENERGY ${hero.energy}`,
       `STEPS ${hero.steps}  BUMPS ${hero.bumps}`,
       `SEED ${seedLabel(this.dungeon.seed)}`,
+      `SEEN ${Math.floor(this.vision.progress * 100)}%${this.revealed ? ' (NO FOG)' : ''}`,
       `SCALE ${this.screen.scale}X`,
     ]
     ctx.fillStyle = 'rgba(13, 11, 20, 0.8)'

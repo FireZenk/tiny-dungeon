@@ -1,5 +1,6 @@
 import { hash } from '../engine/math'
 import { VIEW_H, VIEW_W } from '../engine/screen'
+import type { Vision } from '../world/fov'
 import { T, type TileMap } from '../world/tilemap'
 import {
   FLOOR_VARIANTS,
@@ -16,6 +17,9 @@ export interface TorchLight {
   /** Screen-space position of the flame. */
   x: number
   y: number
+  /** Cell the torch hangs on. */
+  tx: number
+  ty: number
   /** Stable per-torch phase so torches don't flicker in sync. */
   seed: number
 }
@@ -80,20 +84,24 @@ export class TileRenderer {
     return layers
   }
 
-  /** Draw every tile intersecting the view whose top-left is at (camX, camY). */
-  draw(ctx: CanvasRenderingContext2D, camX: number, camY: number, time: number) {
+  /**
+   * Draw every tile intersecting the view whose top-left is at (camX, camY).
+   * With `vision`, unexplored tiles are skipped and torches out of sight freeze.
+   */
+  draw(ctx: CanvasRenderingContext2D, camX: number, camY: number, time: number, vision: Vision | null) {
     const { map, tileset } = this
     if (!map) return
     const [x0, y0, x1, y1] = visibleRange(map, camX, camY)
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
+        if (vision && !vision.knows(x, y)) continue
         const i = y * map.w + x
         const px = x * TILE - camX
         const py = y * TILE - camY
         for (const name of this.layers[i]) tileset.draw(ctx, name, px, py)
         const seed = this.torches.get(i)
         if (seed !== undefined) {
-          const frame = Math.floor(time * 8 + seed) % TORCH_FRAMES
+          const frame = !vision || vision.sees(x, y) ? Math.floor(time * 8 + seed) % TORCH_FRAMES : 0
           tileset.draw(ctx, `torch${frame}`, px, py)
         }
       }
@@ -106,9 +114,11 @@ export class TileRenderer {
     if (!map) return []
     const out: TorchLight[] = []
     for (const [i, seed] of this.torches) {
-      const x = (i % map.w) * TILE + 8 - camX
-      const y = Math.floor(i / map.w) * TILE + 4 - camY
-      if (x > -margin && y > -margin && x < VIEW_W + margin && y < VIEW_H + margin) out.push({ x, y, seed })
+      const tx = i % map.w
+      const ty = Math.floor(i / map.w)
+      const x = tx * TILE + 8 - camX
+      const y = ty * TILE + 4 - camY
+      if (x > -margin && y > -margin && x < VIEW_W + margin && y < VIEW_H + margin) out.push({ x, y, tx, ty, seed })
     }
     return out
   }

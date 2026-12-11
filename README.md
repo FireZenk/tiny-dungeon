@@ -9,9 +9,9 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 
 - [x] Vite + TypeScript scaffold with a fixed-timestep game loop — 60 updates/s with render interpolation, integer-scaled pixel-perfect canvas, keyboard input, bitmap font, F3 debug overlay and auto-pause on blur
 - [x] Tile renderer and pixel-art tileset — 33 tiles painted in code into one atlas (flagstone floors, brick walls with 3/4 autotiling, doors, stairs, animated torches, bones), viewport culling, smooth follow camera and a light-mask pass with flickering torchlight
-- [x] BSP dungeon generation — seeded binary space partitioning into leaves, one room per leaf, nearest-pair L-corridors up the tree plus a few loops, auto walls, doors on chokepoints and stairs in the farthest room; shareable seeds in the URL hash (`#1A2B3C4D`) and an M minimap that shows the BSP partition
+- [x] BSP dungeon generation — seeded binary space partitioning into leaves, one room per leaf, nearest-pair L-corridors up the tree plus a few loops, auto walls, doors on chokepoints and stairs in the farthest room; shareable seeds in the URL hash (`#1A2B3C4D`) and a minimap that can show the BSP partition (M, then V)
 - [x] Player movement, collision and turn system — grid-based steps with eased tweens, hold-to-walk and buffered taps, free wall bumps with a lunge animation, and an energy-based turn scheduler (speed-driven, ready for monsters) with a turn counter and "your move" cursor
-- [ ] Shadowcasting FOV and fog of war
+- [x] Shadowcasting FOV and fog of war — symmetric shadowcasting (if you see it, it sees you) with doors that block sight until you stand in them, soft fog that remembers explored rooms in cold blue, torches that only glow while in view, and a minimap that fills in as you explore
 - [ ] Enemies with chase AI
 - [ ] Combat, HP and floating damage numbers
 - [ ] Juice — screen shake, hit flash, particles
@@ -27,9 +27,10 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 | Arrows / WASD / Numpad | Step one tile (hold to keep walking) |
 | Space / . / Numpad 5 | Wait a turn |
 | M | Toggle floor minimap |
+| V | Toggle fog of war (reveals the whole floor) |
 | N | Generate a new dungeon |
 | T | Toggle tileset viewer |
-| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, seed, scale) |
+| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, seed, explored %, scale) |
 | P / Esc | Pause |
 
 ## Stack

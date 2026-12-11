@@ -1,5 +1,5 @@
 /** Keyboard state: `down` = held right now, `pressed` = went down this update. */
-export type Action = 'up' | 'down' | 'left' | 'right' | 'wait' | 'debug' | 'pause' | 'tiles' | 'map' | 'regen'
+export type Action = 'up' | 'down' | 'left' | 'right' | 'wait' | 'debug' | 'pause' | 'tiles' | 'map' | 'fog' | 'regen'
 
 const BINDINGS: Record<string, Action> = {
   ArrowUp: 'up',
@@ -23,6 +23,7 @@ const BINDINGS: Record<string, Action> = {
   Escape: 'pause',
   KeyT: 'tiles',
   KeyM: 'map',
+  KeyV: 'fog',
   KeyN: 'regen',
 }
 

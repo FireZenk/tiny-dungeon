@@ -16,7 +16,7 @@ export class Lighting {
   private readonly canvas: HTMLCanvasElement
   private readonly mask: CanvasRenderingContext2D
   private readonly lights: Light[] = []
-  ambient = 0.8
+  ambient = 0.55
 
   constructor() {
     this.canvas = document.createElement('canvas')
