@@ -262,8 +262,11 @@ function wallRing(r: Rect): [number, number, 'h' | 'v'][] {
   return out
 }
 
-/** Breadth-first walking distance from `from` to every open tile (-1 = unreachable). */
-export function floodDistance(map: TileMap, from: Point) {
+/**
+ * Breadth-first walking distance from `from` to every open tile (-1 = unreachable).
+ * Tiles reported by `blocked` count as walls.
+ */
+export function floodDistance(map: TileMap, from: Point, blocked?: (x: number, y: number) => boolean) {
   const dist = new Int32Array(map.w * map.h).fill(-1)
   const queue = [from.y * map.w + from.x]
   dist[queue[0]] = 0
@@ -278,7 +281,7 @@ export function floodDistance(map: TileMap, from: Point) {
       [x, y - 1],
     ]) {
       const j = ny * map.w + nx
-      if (map.isOpen(nx, ny) && dist[j] < 0) {
+      if (map.isOpen(nx, ny) && dist[j] < 0 && !blocked?.(nx, ny)) {
         dist[j] = dist[i] + 1
         queue.push(j)
       }

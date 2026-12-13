@@ -6,6 +6,15 @@ export function clamp(v: number, min: number, max: number) {
   return Math.max(min, Math.min(max, v))
 }
 
+/** Move `v` toward `target` by at most `step`, never overshooting. */
+export function approach(v: number, target: number, step: number) {
+  return v < target ? Math.min(target, v + step) : Math.max(target, v - step)
+}
+
+export function easeOutQuad(t: number) {
+  return 1 - (1 - t) * (1 - t)
+}
+
 /** Cheap deterministic integer hash for decoration placement. */
 export function hash(a: number, b: number) {
   let h = (a * 374761393 + b * 668265263) | 0

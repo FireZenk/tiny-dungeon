@@ -1,33 +1,31 @@
 import { drawText, drawTextCentered, textWidth } from './engine/font'
 import { GameLoop } from './engine/loop'
 import { Input } from './engine/input'
-import { clamp, lerp } from './engine/math'
+import { clamp, easeOutQuad, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
 import { Fog } from './gfx/fog'
 import { Lighting } from './gfx/lighting'
+import { MonsterView } from './gfx/monsters'
 import { TileRenderer } from './gfx/renderer'
+import { BUMP_TIME, drawSprite, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './gfx/sprites'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
 import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
-import { Vision } from './world/fov'
-import { Hero, type Intent } from './world/hero'
+import { Floor } from './world/floor'
+import type { Intent } from './world/hero'
 import { T } from './world/tilemap'
 import { TurnScheduler } from './world/turns'
 
 const CAMERA_LAG = 8 // higher = snappier follow
-const STEP_TIME = 0.1 // seconds to slide one tile
-const BUMP_TIME = 0.14 // seconds for the wall-bump nudge
 const REPEAT_DELAY = 0.2 // hold a key this long and the hero keeps walking
 const WAIT_FX_TIME = 0.7
 const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
-// The 8×8 hero sits inside its 16×16 tile, feet a little below center.
-const SPRITE_X = 4
-const SPRITE_Y = 5
 
 /** Tween currently playing on the hero sprite. Logic is already resolved. */
 type HeroAnim =
   | { kind: 'step'; fromX: number; fromY: number; t: number }
   | { kind: 'bump'; dx: number; dy: number; t: number }
+  | { kind: 'rest'; t: number }
 
 // 8×8 placeholder hero: a hooded wanderer. '.' transparent, letters index COLORS.
 const HERO_SPRITE = [
@@ -61,11 +59,10 @@ export class Game {
   private readonly tiles = new TileRenderer(this.tileset)
   private readonly lighting = new Lighting()
   private readonly fog = new Fog()
-  private dungeon: Dungeon = generateDungeon(seedFromUrl() ?? randomSeed())
 
   private readonly turns = new TurnScheduler()
-  private hero!: Hero
-  private vision!: Vision
+  private floor!: Floor
+  private monsters: MonsterView[] = []
   private anim: HeroAnim | null = null
   private buffered: Intent | null = null
   private holdTime = 0
@@ -86,7 +83,7 @@ export class Game {
 
   constructor(parent: HTMLElement) {
     this.screen = new Screen(parent)
-    this.enterDungeon(this.dungeon)
+    this.enterDungeon(generateDungeon(seedFromUrl() ?? randomSeed()))
     this.loop = new GameLoop({
       update: (dt) => this.update(dt),
       render: (alpha) => this.render(alpha),
@@ -103,20 +100,31 @@ export class Game {
     this.loop.start()
   }
 
-  private get map() {
-    return this.dungeon.map
+  private get dungeon() {
+    return this.floor.dungeon
   }
 
-  /** Bake a freshly generated floor, drop the hero in and snap the camera. */
+  private get map() {
+    return this.floor.map
+  }
+
+  private get hero() {
+    return this.floor.hero
+  }
+
+  private get vision() {
+    return this.floor.vision
+  }
+
+  /** Bake a freshly generated floor, drop everyone in and snap the camera. */
   private enterDungeon(dungeon: Dungeon) {
-    this.dungeon = dungeon
+    this.floor = new Floor(dungeon, SIGHT_RADIUS)
+    this.monsters = this.floor.monsters.map((m) => new MonsterView(m))
     this.tiles.setMap(dungeon.map)
-    this.hero = new Hero(dungeon.map, dungeon.start.x, dungeon.start.y)
-    this.vision = new Vision(dungeon.map, SIGHT_RADIUS)
-    this.vision.look(this.hero.x, this.hero.y)
     this.fog.reset(this.vision)
     this.turns.clear()
     this.turns.add(this.hero)
+    for (const m of this.floor.monsters) this.turns.add(m)
     this.anim = null
     this.buffered = null
     this.waitFx = 0
@@ -153,12 +161,15 @@ export class Game {
     for (const e of this.hero.takeEvents()) {
       if (e.kind === 'step') {
         this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
-        this.vision.look(this.hero.x, this.hero.y)
       } else if (e.kind === 'bump') {
         this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
         this.holdBlocked = true // don't keep head-butting the wall while held
-      } else this.waitFx = WAIT_FX_TIME
+      } else {
+        this.anim = { kind: 'rest', t: 0 } // paces held waits like walking
+        this.waitFx = WAIT_FX_TIME
+      }
     }
+    this.updateMonsters(dt)
     this.waitFx = Math.max(0, this.waitFx - dt)
     this.heroPx = this.animate(dt)
     this.fog.update(dt)
@@ -172,6 +183,18 @@ export class Game {
     this.flicker = 1 + 0.04 * Math.sin(this.time * 9) + 0.03 * Math.sin(this.time * 23.7)
 
     input.endFrame()
+  }
+
+  private updateMonsters(dt: number) {
+    for (const view of this.monsters) {
+      const seen = this.vision.sees(view.monster.x, view.monster.y)
+      if (seen && !view.met) {
+        view.met = true
+        this.holdBlocked = true // new company: stop auto-walking and let the player react
+      }
+      view.play(view.monster.takeEvents())
+      view.update(dt, seen || this.revealed)
+    }
   }
 
   /**
@@ -215,10 +238,16 @@ export class Game {
       return { x: lerp(a.fromX * TILE, tx, k), y: lerp(a.fromY * TILE, ty, k) }
     }
 
-    // Bump: lunge 3px toward the wall and spring back.
+    if (a.kind === 'rest') {
+      a.t += dt / STEP_TIME
+      if (a.t >= 1) this.anim = null
+      return { x: tx, y: ty }
+    }
+
+    // Bump: lunge toward the wall and spring back.
     a.t = Math.min(1, a.t + dt / BUMP_TIME)
     if (a.t >= 1) this.anim = null
-    const push = Math.sin(a.t * Math.PI) * 3
+    const push = lungeOffset(a.t)
     return { x: tx + a.dx * push, y: ty + a.dy * push }
   }
 
@@ -239,13 +268,22 @@ export class Game {
     // Tile-space top-left of the hero, in screen pixels.
     const x = Math.round(lerp(this.prev.x, this.heroPx.x, alpha)) - camX
     const y = Math.round(lerp(this.prev.y, this.heroPx.y, alpha)) - camY
-    const hop = this.anim?.kind === 'step' && Math.sin(this.anim.t * Math.PI) > 0.5 ? -1 : 0
+    const hop = this.anim?.kind === 'step' && Math.sin(this.anim.t * Math.PI) > 0.5 ? 1 : 0
 
     ctx.fillStyle = PALETTE.void
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
     this.tiles.draw(ctx, camX, camY, this.time, this.revealed ? null : this.vision)
     if (this.awaitingInput()) this.drawTurnCursor(ctx, x, y)
-    this.drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y + hop, this.hero.facing < 0)
+    // Back to front, so whoever stands lower on screen overlaps the rest.
+    const creatures = [
+      {
+        y: this.heroPx.y,
+        draw: () =>
+          drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y, this.hero.facing < 0, hop),
+      },
+      ...this.monsters.map((m) => ({ y: m.groundY, draw: () => m.draw(ctx, camX, camY, alpha, this.time) })),
+    ]
+    for (const c of creatures.sort((a, b) => a.y - b.y)) c.draw()
 
     this.lighting.add(x + TILE / 2, y + TILE / 2, 96 * this.flicker, 1)
     for (const t of this.tiles.visibleTorches(camX, camY)) {
@@ -258,6 +296,7 @@ export class Game {
     this.lighting.apply(ctx)
     if (!this.revealed) this.fog.draw(ctx, camX, camY)
 
+    for (const m of this.monsters) m.drawEmote(ctx, camX, camY, alpha, this.time)
     if (this.waitFx > 0) this.drawWaitFx(ctx, x, y)
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
     const turn = `TURN ${this.turns.tick}`
@@ -309,27 +348,6 @@ export class Game {
     ctx.globalAlpha = 1
   }
 
-  private drawSprite(
-    ctx: CanvasRenderingContext2D,
-    sprite: string[],
-    colors: Record<string, string>,
-    x: number,
-    y: number,
-    flip = false,
-  ) {
-    const w = sprite[0].length
-    ctx.fillStyle = 'rgba(0,0,0,0.35)'
-    ctx.fillRect(x + 1, y + sprite.length, w - 2, 1)
-    sprite.forEach((row, sy) => {
-      for (let sx = 0; sx < row.length; sx++) {
-        const color = colors[row[sx]]
-        if (!color) continue
-        ctx.fillStyle = color
-        ctx.fillRect(x + (flip ? w - 1 - sx : sx), y + sy, 1, 1)
-      }
-    })
-  }
-
   /**
    * Floor overview at 2px per tile: explored ground only, with what's in sight
    * picked out brighter. Revealed, it shows the whole floor and outlines the BSP
@@ -377,6 +395,13 @@ export class Game {
 
     ctx.globalAlpha = 1
 
+    // Monsters in sight: pale while calm, glowing once they are after you.
+    for (const m of this.floor.monsters) {
+      if (!revealed && !vision.sees(m.x, m.y)) continue
+      ctx.fillStyle = m.mood === 'hunt' ? PALETTE.ember : PALETTE.bone
+      ctx.fillRect(ox + m.x * s, oy + m.y * s, s, s)
+    }
+
     // Stairs pulse (once found), hero blinks.
     const { stairs } = this.dungeon
     if ((revealed || vision.knows(stairs.x, stairs.y)) && Math.sin(this.time * 6) > 0) {
@@ -420,6 +445,7 @@ export class Game {
   private drawDebug(ctx: CanvasRenderingContext2D, x: number, y: number, camX: number, camY: number) {
     const { fps, ups } = this.loop.stats
     const { hero } = this
+    const { monsters } = this.floor
     const lines = [
       `FPS ${fps}`,
       `UPS ${ups}`,
@@ -431,6 +457,7 @@ export class Game {
       `STEPS ${hero.steps}  BUMPS ${hero.bumps}`,
       `SEED ${seedLabel(this.dungeon.seed)}`,
       `SEEN ${Math.floor(this.vision.progress * 100)}%${this.revealed ? ' (NO FOG)' : ''}`,
+      `FOES ${monsters.length}  HUNTING ${monsters.filter((m) => m.mood === 'hunt').length}`,
       `SCALE ${this.screen.scale}X`,
     ]
     ctx.fillStyle = 'rgba(13, 11, 20, 0.8)'
@@ -473,10 +500,6 @@ function directionOf(test: (a: 'up' | 'down' | 'left' | 'right') => boolean): In
   if (test('left')) return { kind: 'move', dx: -1, dy: 0 }
   if (test('right')) return { kind: 'move', dx: 1, dy: 0 }
   return null
-}
-
-function easeOutQuad(t: number) {
-  return 1 - (1 - t) * (1 - t)
 }
 
 /** Seeds are shown (and shared in the URL) as 8 uppercase hex digits. */

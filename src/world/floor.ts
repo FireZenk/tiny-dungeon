@@ -1,0 +1,45 @@
+import { mulberry32 } from '../engine/math'
+import { center, type Dungeon, type Point } from './bsp'
+import { Vision } from './fov'
+import { Hero } from './hero'
+import { type Monster, spawnMonsters } from './monsters'
+
+/**
+ * Everything alive on one dungeon floor. Actors get a reference to it, which is
+ * how the hero and the monsters find out about each other.
+ */
+export class Floor {
+  readonly dungeon: Dungeon
+  readonly vision: Vision
+  readonly hero: Hero
+  readonly monsters: Monster[]
+  /** Seeded like the dungeon: same seed and same moves, same monster behavior. */
+  readonly rand: () => number
+
+  constructor(dungeon: Dungeon, sightRadius: number) {
+    this.dungeon = dungeon
+    this.rand = mulberry32(dungeon.seed ^ 0x5eed)
+    this.vision = new Vision(dungeon.map, sightRadius)
+    this.hero = new Hero(this, dungeon.start.x, dungeon.start.y)
+    this.vision.look(this.hero.x, this.hero.y)
+    this.monsters = spawnMonsters(this)
+  }
+
+  get map() {
+    return this.dungeon.map
+  }
+
+  monsterAt(x: number, y: number) {
+    return this.monsters.find((m) => m.x === x && m.y === y) ?? null
+  }
+
+  occupied(x: number, y: number) {
+    return (this.hero.x === x && this.hero.y === y) || this.monsterAt(x, y) !== null
+  }
+
+  /** Center of a random room: somewhere to wander off to. */
+  randomRoom(): Point {
+    const { rooms } = this.dungeon
+    return center(rooms[Math.floor(this.rand() * rooms.length)])
+  }
+}

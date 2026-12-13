@@ -1,4 +1,4 @@
-import { lerp } from '../engine/math'
+import { approach, lerp } from '../engine/math'
 import type { Vision } from '../world/fov'
 import { TILE } from './tileset'
 
@@ -94,8 +94,4 @@ export class Fog {
       }
     }
   }
-}
-
-function approach(v: number, target: number, step: number) {
-  return v < target ? Math.min(target, v + step) : Math.max(target, v - step)
 }

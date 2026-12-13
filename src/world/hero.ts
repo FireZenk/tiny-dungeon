@@ -1,4 +1,4 @@
-import type { TileMap } from './tilemap'
+import type { Floor } from './floor'
 import { ACTION_COST, type Actor } from './turns'
 
 export type Intent = { kind: 'move'; dx: number; dy: number } | { kind: 'wait' }
@@ -12,7 +12,7 @@ export type HeroEvent =
 /**
  * The player as a turn-scheduler actor. Input never moves the hero directly:
  * it queues an `Intent`, and the hero only acts when the scheduler hands it
- * the turn — the same path every monster will take.
+ * the turn — the same path every monster takes.
  */
 export class Hero implements Actor {
   readonly name = 'hero'
@@ -26,10 +26,10 @@ export class Hero implements Actor {
 
   private intent: Intent | null = null
   private events: HeroEvent[] = []
-  private map: TileMap
+  private readonly floor: Floor
 
-  constructor(map: TileMap, x: number, y: number) {
-    this.map = map
+  constructor(floor: Floor, x: number, y: number) {
+    this.floor = floor
     this.x = x
     this.y = y
   }
@@ -64,15 +64,22 @@ export class Hero implements Actor {
     if (dx) this.facing = dx < 0 ? -1 : 1
     const nx = this.x + dx
     const ny = this.y + dy
-    if (!this.map.isOpen(nx, ny)) {
+    if (!this.floor.map.isOpen(nx, ny)) {
       // Walking into a wall is free: no turn wasted on a misclick.
       this.bumps++
       this.events.push({ kind: 'bump', dx, dy })
       return 0
     }
+    // No weapons yet: squeeze past whatever is in the way by trading places,
+    // so nothing can ever cork a corridor. It will not go unnoticed, though.
+    const other = this.floor.monsterAt(nx, ny)
+    other?.moveTo(this.x, this.y)
     this.events.push({ kind: 'step', fromX: this.x, fromY: this.y })
     this.x = nx
     this.y = ny
+    // Look around right away: monsters acting this same turn rely on it.
+    this.floor.vision.look(nx, ny)
+    other?.alert()
     this.steps++
     return ACTION_COST
   }
