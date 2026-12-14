@@ -3,11 +3,13 @@ import { GameLoop } from './engine/loop'
 import { Input } from './engine/input'
 import { clamp, easeOutQuad, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
+import { Floaters } from './gfx/floaters'
 import { Fog } from './gfx/fog'
+import { HealthBar } from './gfx/health'
 import { Lighting } from './gfx/lighting'
-import { MonsterView } from './gfx/monsters'
+import { type Blow, MonsterView } from './gfx/monsters'
 import { TileRenderer } from './gfx/renderer'
-import { BUMP_TIME, drawSprite, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './gfx/sprites'
+import { BUMP_TIME, drawSprite, IMPACT_TIME, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './gfx/sprites'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
 import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
@@ -19,6 +21,8 @@ import { TurnScheduler } from './world/turns'
 const CAMERA_LAG = 8 // higher = snappier follow
 const REPEAT_DELAY = 0.2 // hold a key this long and the hero keeps walking
 const WAIT_FX_TIME = 0.7
+const BLOW_GAP = 0.08 // between attackers, so a mob's hits can be told apart
+const DEATH_FADE = 0.6 // seconds for the "you died" veil to settle
 const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
 
 /** Tween currently playing on the hero sprite. Logic is already resolved. */
@@ -46,6 +50,24 @@ const HERO_COLORS: Record<string, string> = {
   b: '#3a2f22',
 }
 
+// What's left of the hero once their HP run out.
+const GRAVE_SPRITE = [
+  '..ssss..',
+  '.sSSSSs.',
+  '.sSddSs.',
+  '.sSSSSs.',
+  '.sSddSs.',
+  '.sSSSSs.',
+  '.sSSSSs.',
+  'mmsmmsmm',
+]
+const GRAVE_COLORS: Record<string, string> = {
+  s: PALETTE.iron,
+  S: PALETTE.boneShade,
+  d: PALETTE.stoneEdge,
+  m: PALETTE.moss,
+}
+
 interface Vec {
   x: number
   y: number
@@ -59,15 +81,18 @@ export class Game {
   private readonly tiles = new TileRenderer(this.tileset)
   private readonly lighting = new Lighting()
   private readonly fog = new Fog()
+  private readonly floaters = new Floaters()
 
   private readonly turns = new TurnScheduler()
   private floor!: Floor
   private monsters: MonsterView[] = []
+  private health!: HealthBar
   private anim: HeroAnim | null = null
   private buffered: Intent | null = null
   private holdTime = 0
   private holdBlocked = false
   private waitFx = 0
+  private deathFx = 0 // seconds since the hero visibly fell
 
   // Previous and current pixel state, interpolated on render.
   private prev: Vec = { x: 0, y: 0 }
@@ -120,6 +145,8 @@ export class Game {
   private enterDungeon(dungeon: Dungeon) {
     this.floor = new Floor(dungeon, SIGHT_RADIUS)
     this.monsters = this.floor.monsters.map((m) => new MonsterView(m))
+    this.health = new HealthBar(this.hero)
+    this.floaters.clear()
     this.tiles.setMap(dungeon.map)
     this.fog.reset(this.vision)
     this.turns.clear()
@@ -128,6 +155,7 @@ export class Game {
     this.anim = null
     this.buffered = null
     this.waitFx = 0
+    this.deathFx = 0
     this.heroPx = { x: this.hero.x * TILE, y: this.hero.y * TILE }
     this.prev = { ...this.heroPx }
     this.cam = this.cameraTarget()
@@ -149,7 +177,7 @@ export class Game {
     this.prev = { ...this.heroPx }
     this.prevCam = { ...this.cam }
 
-    if (!this.showTileset && !this.showMap) this.readIntent(dt)
+    if (!this.showTileset && !this.showMap && !this.hero.dead) this.readIntent(dt)
 
     // Hand the plan to the hero only once the previous tween has landed, so
     // the sprite never lags behind the simulation by more than one step.
@@ -158,9 +186,18 @@ export class Game {
       this.buffered = null
     }
     this.turns.process()
+    let delay = 0 // how long the hero's own move takes to play out
     for (const e of this.hero.takeEvents()) {
       if (e.kind === 'step') {
         this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
+        delay = STEP_TIME
+      } else if (e.kind === 'attack') {
+        this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
+        this.holdBlocked = true // every swing is a deliberate key press
+        delay = BUMP_TIME
+        this.monsters.find((v) => v.monster === e.target)?.wound(IMPACT_TIME)
+        this.floaters.hit(e.hit, e.target.x, e.target.y, e.hit.crit ? PALETTE.flame : PALETTE.bone, IMPACT_TIME)
+        if (e.target.dead) this.turns.remove(e.target)
       } else if (e.kind === 'bump') {
         this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
         this.holdBlocked = true // don't keep head-butting the wall while held
@@ -169,7 +206,10 @@ export class Game {
         this.waitFx = WAIT_FX_TIME
       }
     }
-    this.updateMonsters(dt)
+    this.updateMonsters(dt, delay)
+    this.health.update(dt)
+    if (this.fallen) this.deathFx += dt
+    this.floaters.update(dt)
     this.waitFx = Math.max(0, this.waitFx - dt)
     this.heroPx = this.animate(dt)
     this.fog.update(dt)
@@ -185,16 +225,24 @@ export class Game {
     input.endFrame()
   }
 
-  private updateMonsters(dt: number) {
+  private updateMonsters(dt: number, delay: number) {
+    const blows: Blow[] = []
     for (const view of this.monsters) {
       const seen = this.vision.sees(view.monster.x, view.monster.y)
       if (seen && !view.met) {
         view.met = true
         this.holdBlocked = true // new company: stop auto-walking and let the player react
       }
-      view.play(view.monster.takeEvents())
+      blows.push(...view.play(view.monster.takeEvents(), delay + blows.length * BLOW_GAP))
       view.update(dt, seen || this.revealed)
     }
+    this.monsters = this.monsters.filter((v) => !v.gone)
+    if (!blows.length) return
+    this.holdBlocked = true // under attack: no sleepwalking through it
+    for (const { hit, at } of blows) this.floaters.hit(hit, this.hero.x, this.hero.y, PALETTE.wound, at)
+    // Dropping at the first blow reads as a reaction; dying waits for the last one.
+    const times = blows.map((b) => b.at)
+    this.health.hold(this.hero.dead ? Math.max(...times) : Math.min(...times))
   }
 
   /**
@@ -279,7 +327,9 @@ export class Game {
       {
         y: this.heroPx.y,
         draw: () =>
-          drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y, this.hero.facing < 0, hop),
+          this.fallen
+            ? drawSprite(ctx, GRAVE_SPRITE, GRAVE_COLORS, x + SPRITE_X, y + SPRITE_Y)
+            : drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y, this.hero.facing < 0, hop),
       },
       ...this.monsters.map((m) => ({ y: m.groundY, draw: () => m.draw(ctx, camX, camY, alpha, this.time) })),
     ]
@@ -296,14 +346,17 @@ export class Game {
     this.lighting.apply(ctx)
     if (!this.revealed) this.fog.draw(ctx, camX, camY)
 
-    for (const m of this.monsters) m.drawEmote(ctx, camX, camY, alpha, this.time)
+    for (const m of this.monsters) m.drawStatus(ctx, camX, camY, alpha, this.time)
+    this.floaters.draw(ctx, camX, camY)
     if (this.waitFx > 0) this.drawWaitFx(ctx, x, y)
+    if (this.fallen) this.drawFallen(ctx)
+    this.drawHealth(ctx)
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
     const turn = `TURN ${this.turns.tick}`
     drawText(ctx, turn, VIEW_W - textWidth(turn) - 4, 4, PALETTE.ember)
     drawTextCentered(
       ctx,
-      'WASD STEP  -  SPACE WAIT  -  M MAP  -  N NEW  -  T TILES  -  P PAUSE',
+      'WASD MOVE/ATTACK  -  SPACE WAIT  -  M MAP  -  N NEW  -  T TILES  -  P PAUSE',
       VIEW_W / 2,
       VIEW_H - 9,
       PALETTE.dim,
@@ -317,7 +370,35 @@ export class Game {
 
   /** The hero is idle and the scheduler is waiting on the player. */
   private awaitingInput() {
-    return !this.anim && !this.buffered && !this.hero.hasPlan
+    return !this.anim && !this.buffered && !this.hero.hasPlan && !this.hero.dead
+  }
+
+  /** Dead on screen too: the killing blow has landed. */
+  private get fallen() {
+    return this.health.hp <= 0
+  }
+
+  /** Hero health, top left. The bar blinks when it's nearly over. */
+  private drawHealth(ctx: CanvasRenderingContext2D) {
+    const { hp } = this.health
+    const low = hp <= this.hero.maxHp * 0.3 && Math.sin(this.time * 8) > 0
+    drawText(ctx, 'HP', 4, 4, PALETTE.ember)
+    this.health.draw(ctx, 14, 4, 40, 5, low ? PALETTE.flame : PALETTE.blood)
+    drawText(ctx, `${hp}/${this.hero.maxHp}`, 58, 4, PALETTE.bone)
+  }
+
+  /** The end of the road: dim the dungeon and offer another one. */
+  private drawFallen(ctx: CanvasRenderingContext2D) {
+    const k = Math.min(1, this.deathFx / DEATH_FADE)
+    const { kills } = this.hero
+    ctx.globalAlpha = k
+    ctx.fillStyle = 'rgba(13, 11, 20, 0.6)'
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
+    drawTextCentered(ctx, 'YOU DIED', VIEW_W / 2, 48, PALETTE.blood, 3)
+    const score = `${kills} ${kills === 1 ? 'KILL' : 'KILLS'} IN ${this.turns.tick} TURNS`
+    drawTextCentered(ctx, score, VIEW_W / 2, 118, PALETTE.bone)
+    drawTextCentered(ctx, 'PRESS N FOR A NEW DUNGEON', VIEW_W / 2, 130, PALETTE.ember)
+    ctx.globalAlpha = 1
   }
 
   /** Four pulsing corner ticks around the hero's tile: "your move". */
@@ -455,14 +536,15 @@ export class Game {
       `TURN ${this.turns.tick}`,
       `ENERGY ${hero.energy}`,
       `STEPS ${hero.steps}  BUMPS ${hero.bumps}`,
+      `KILLS ${hero.kills}`,
       `SEED ${seedLabel(this.dungeon.seed)}`,
       `SEEN ${Math.floor(this.vision.progress * 100)}%${this.revealed ? ' (NO FOG)' : ''}`,
       `FOES ${monsters.length}  HUNTING ${monsters.filter((m) => m.mood === 'hunt').length}`,
       `SCALE ${this.screen.scale}X`,
     ]
     ctx.fillStyle = 'rgba(13, 11, 20, 0.8)'
-    ctx.fillRect(2, 2, 74, lines.length * 7 + 3)
-    lines.forEach((line, i) => drawText(ctx, line, 4, 4 + i * 7, PALETTE.bone))
+    ctx.fillRect(2, 12, 74, lines.length * 7 + 3)
+    lines.forEach((line, i) => drawText(ctx, line, 4, 14 + i * 7, PALETTE.bone))
   }
 
   private drawPaused(ctx: CanvasRenderingContext2D) {

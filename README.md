@@ -13,7 +13,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 - [x] Player movement, collision and turn system — grid-based steps with eased tweens, hold-to-walk and buffered taps, free wall bumps with a lunge animation, and an energy-based turn scheduler (speed-driven, ready for monsters) with a turn counter and "your move" cursor
 - [x] Shadowcasting FOV and fog of war — symmetric shadowcasting (if you see it, it sees you) with doors that block sight until you stand in them, soft fog that remembers explored rooms in cold blue, torches that only glow while in view, and a minimap that fills in as you explore
 - [x] Enemies with chase AI — slimes, rat packs, erratic bats and stubborn skeletons, each with its own speed and senses; they sleep or patrol until they notice you, flood-fill their way to you (fanning out around each other to surround), and hunt where they *last saw* you, so slipping through a door can shake them off
-- [ ] Combat, HP and floating damage numbers
+- [x] Combat, HP and floating damage numbers — walk into a monster to hit it, with misses, double-damage crits and guaranteed-crit sneak attacks on anything asleep; blows play out in order with numbers popping as they land, health bars that trail what you just lost, slow regeneration and permadeath
 - [ ] Juice — screen shake, hit flash, particles
 - [ ] Items, potions and inventory
 - [ ] Stairs, multiple floors, difficulty scaling
@@ -24,13 +24,13 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 
 | Key | Action |
 |---|---|
-| Arrows / WASD / Numpad | Step one tile (hold to keep walking); squeeze past a monster by swapping places |
+| Arrows / WASD / Numpad | Step one tile (hold to keep walking); walk into a monster to attack it |
 | Space / . / Numpad 5 | Wait a turn |
 | M | Toggle floor minimap |
 | V | Toggle fog of war (reveals the whole floor) |
 | N | Generate a new dungeon |
 | T | Toggle tileset viewer |
-| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, seed, explored %, foes, scale) |
+| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, kills, seed, explored %, foes, scale) |
 | P / Esc | Pause |
 
 ## Stack

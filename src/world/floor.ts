@@ -33,6 +33,12 @@ export class Floor {
     return this.monsters.find((m) => m.x === x && m.y === y) ?? null
   }
 
+  /** Take a slain monster off the floor, freeing its tile. */
+  bury(monster: Monster) {
+    const i = this.monsters.indexOf(monster)
+    if (i >= 0) this.monsters.splice(i, 1)
+  }
+
   occupied(x: number, y: number) {
     return (this.hero.x === x && this.hero.y === y) || this.monsterAt(x, y) !== null
   }

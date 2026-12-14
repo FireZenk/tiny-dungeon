@@ -1,4 +1,5 @@
 import type { Point } from './bsp'
+import { type Fighter, type Hit, strike } from './combat'
 import type { Floor } from './floor'
 import { DIRS, stepToward } from './path'
 import { T } from './tilemap'
@@ -7,6 +8,10 @@ import { ACTION_COST, type Actor } from './turns'
 export type MonsterKind = 'slime' | 'rat' | 'bat' | 'skeleton'
 
 interface Species {
+  hp: number
+  damage: readonly [number, number]
+  /** Extra chance of dodging a blow. */
+  evasion: number
   /** Energy per tick; the hero has 100. */
   speed: number
   /** Chance to notice the hero from right next to them; fades with distance. */
@@ -22,16 +27,16 @@ interface Species {
 }
 
 export const SPECIES: Record<MonsterKind, Species> = {
-  slime: { speed: 50, alertness: 0.6, memory: 4, erratic: 0, pack: 1, weight: 4 },
-  rat: { speed: 100, alertness: 0.9, memory: 6, erratic: 0.1, pack: 3, weight: 3 },
-  bat: { speed: 150, alertness: 0.8, memory: 5, erratic: 0.45, pack: 2, weight: 2 },
-  skeleton: { speed: 75, alertness: 0.7, memory: 14, erratic: 0, pack: 1, weight: 2 },
+  slime: { hp: 9, damage: [2, 3], evasion: 0, speed: 50, alertness: 0.6, memory: 4, erratic: 0, pack: 1, weight: 4 },
+  rat: { hp: 4, damage: [1, 2], evasion: 0.05, speed: 100, alertness: 0.9, memory: 6, erratic: 0.1, pack: 3, weight: 3 },
+  bat: { hp: 5, damage: [1, 2], evasion: 0.2, speed: 150, alertness: 0.8, memory: 5, erratic: 0.45, pack: 2, weight: 2 },
+  skeleton: { hp: 13, damage: [2, 5], evasion: 0, speed: 75, alertness: 0.7, memory: 14, erratic: 0, pack: 1, weight: 2 },
 }
 
 /** What a monster just did, for the renderer to animate. */
 export type MonsterEvent =
   | { kind: 'step'; fromX: number; fromY: number }
-  | { kind: 'lunge'; dx: number; dy: number }
+  | { kind: 'lunge'; dx: number; dy: number; hit: Hit }
   | { kind: 'alert' }
   | { kind: 'lost' }
 
@@ -45,12 +50,16 @@ export type Mood = 'asleep' | 'wander' | 'hunt'
  * While hunting it heads for where it last *saw* the hero, not for where the
  * hero is, so breaking line of sight (doors!) is a real way to escape.
  */
-export class Monster implements Actor {
+export class Monster implements Actor, Fighter {
   readonly name: MonsterKind
   readonly species: Species
   x: number
   y: number
   speed: number
+  hp: number
+  readonly maxHp: number
+  readonly damage: readonly [number, number]
+  readonly evasion: number
   energy = 0
   facing: 1 | -1 = 1
   mood: Mood
@@ -65,6 +74,9 @@ export class Monster implements Actor {
     this.name = kind
     this.species = SPECIES[kind]
     this.speed = this.species.speed
+    this.hp = this.maxHp = this.species.hp
+    this.damage = this.species.damage
+    this.evasion = this.species.evasion
     this.x = x
     this.y = y
     this.mood = mood
@@ -77,9 +89,14 @@ export class Monster implements Actor {
     return out
   }
 
+  get dead() {
+    return this.hp <= 0
+  }
+
   act(): number {
+    if (this.dead) return ACTION_COST // slain earlier this very turn
     // Sight is symmetric, so the hero's own field of view answers "can I see them?".
-    const sees = this.floor.vision.sees(this.x, this.y)
+    const sees = !this.floor.hero.dead && this.floor.vision.sees(this.x, this.y)
     if (this.mood === 'hunt') this.hunt(sees)
     else if (sees && this.notices()) this.alert() // startled: noticing takes the turn
     else if (this.mood === 'wander') this.wander()
@@ -96,7 +113,7 @@ export class Monster implements Actor {
   }
 
   /** Relocate one tile, leaving a trail for the renderer. */
-  moveTo(x: number, y: number) {
+  private moveTo(x: number, y: number) {
     this.events.push({ kind: 'step', fromX: this.x, fromY: this.y })
     this.face(x - this.x)
     this.x = x
@@ -120,7 +137,7 @@ export class Monster implements Actor {
     const dx = hero.x - this.x
     const dy = hero.y - this.y
     if (sees && Math.abs(dx) + Math.abs(dy) === 1) {
-      this.events.push({ kind: 'lunge', dx, dy })
+      this.events.push({ kind: 'lunge', dx, dy, hit: strike(this.floor.rand, this, hero) })
       return
     }
     // Trail gone cold: poke around until patience runs out.

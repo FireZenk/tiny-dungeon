@@ -1,6 +1,7 @@
 /** Seconds to slide one tile, and to lunge at something and spring back. */
 export const STEP_TIME = 0.1
 export const BUMP_TIME = 0.14
+export const IMPACT_TIME = BUMP_TIME / 2 // when a lunge connects
 const LUNGE = 3 // px
 
 // 8×8 creatures sit inside their 16×16 tile, feet a little below center.

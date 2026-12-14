@@ -11,6 +11,7 @@ export const PALETTE = {
   boneShade: '#a89f8a',
   dim: '#7a6f8f',
   blood: '#c8445a',
+  wound: '#ff7a86',
   iron: '#6b6478',
   wood: '#5a3d2b',
   woodLight: '#7a5538',
