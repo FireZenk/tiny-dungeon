@@ -5,14 +5,16 @@ import { clamp, easeOutQuad, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
 import { Floaters } from './gfx/floaters'
 import { Fog } from './gfx/fog'
+import { FLASH_TIME, Particles, Shake } from './gfx/juice'
 import { HealthBar } from './gfx/health'
 import { Lighting } from './gfx/lighting'
-import { type Blow, MonsterView } from './gfx/monsters'
+import { type Blow, GORE, MonsterView } from './gfx/monsters'
 import { TileRenderer } from './gfx/renderer'
 import { BUMP_TIME, drawSprite, IMPACT_TIME, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './gfx/sprites'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
 import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
+import type { Hit } from './world/combat'
 import { Floor } from './world/floor'
 import type { Intent } from './world/hero'
 import { T } from './world/tilemap'
@@ -24,6 +26,18 @@ const WAIT_FX_TIME = 0.7
 const BLOW_GAP = 0.08 // between attackers, so a mob's hits can be told apart
 const DEATH_FADE = 0.6 // seconds for the "you died" veil to settle
 const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
+
+// Screen-shake trauma per kind of impact (0 to 1, felt as its square).
+const SHAKE_BUMP = 0.12
+const SHAKE_HIT = 0.2
+const SHAKE_CRIT = 0.38
+const SHAKE_KILL = 0.32
+const SHAKE_HURT = 0.3
+const SHAKE_DEATH = 0.7
+
+const SPARKS = [PALETTE.flame, PALETTE.ember, PALETTE.bone] as const
+const DUST = [PALETTE.stoneEdge, PALETTE.iron, PALETTE.boneShade] as const
+const HERO_BLOOD = [PALETTE.blood, PALETTE.wound, PALETTE.blood] as const
 
 /** Tween currently playing on the hero sprite. Logic is already resolved. */
 type HeroAnim =
@@ -82,6 +96,8 @@ export class Game {
   private readonly lighting = new Lighting()
   private readonly fog = new Fog()
   private readonly floaters = new Floaters()
+  private readonly shake = new Shake()
+  private readonly particles = new Particles()
 
   private readonly turns = new TurnScheduler()
   private floor!: Floor
@@ -93,6 +109,7 @@ export class Game {
   private holdBlocked = false
   private waitFx = 0
   private deathFx = 0 // seconds since the hero visibly fell
+  private heroFlash: number[] = [] // seconds since each blow on the hero (negative: incoming)
 
   // Previous and current pixel state, interpolated on render.
   private prev: Vec = { x: 0, y: 0 }
@@ -147,6 +164,9 @@ export class Game {
     this.monsters = this.floor.monsters.map((m) => new MonsterView(m))
     this.health = new HealthBar(this.hero)
     this.floaters.clear()
+    this.shake.clear()
+    this.particles.clear()
+    this.heroFlash = []
     this.tiles.setMap(dungeon.map)
     this.fog.reset(this.vision)
     this.turns.clear()
@@ -197,10 +217,22 @@ export class Game {
         delay = BUMP_TIME
         this.monsters.find((v) => v.monster === e.target)?.wound(IMPACT_TIME)
         this.floaters.hit(e.hit, e.target.x, e.target.y, e.hit.crit ? PALETTE.flame : PALETTE.bone, IMPACT_TIME)
-        if (e.target.dead) this.turns.remove(e.target)
+        this.impact(e.target, e.hit, GORE[e.target.name], e.dx, e.dy, IMPACT_TIME)
+        if (e.target.dead) {
+          this.turns.remove(e.target)
+          this.splatter(e.target, GORE[e.target.name], 20, 80, IMPACT_TIME)
+          this.shake.add(SHAKE_KILL, IMPACT_TIME)
+        }
       } else if (e.kind === 'bump') {
         this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
         this.holdBlocked = true // don't keep head-butting the wall while held
+        // A puff of grit where the hero's shoulder meets the stone.
+        const { x, y } = this.hero
+        this.particles.burst(
+          { ...spot(x, y), x: x * TILE + TILE / 2 + e.dx * 6, colors: DUST, count: 4, speed: 30, dx: -e.dx, dy: -e.dy },
+          IMPACT_TIME,
+        )
+        this.shake.add(SHAKE_BUMP, IMPACT_TIME)
       } else {
         this.anim = { kind: 'rest', t: 0 } // paces held waits like walking
         this.waitFx = WAIT_FX_TIME
@@ -210,6 +242,9 @@ export class Game {
     this.health.update(dt)
     if (this.fallen) this.deathFx += dt
     this.floaters.update(dt)
+    this.particles.update(dt)
+    this.shake.update(dt)
+    this.heroFlash = this.heroFlash.map((t) => t + dt).filter((t) => t < FLASH_TIME)
     this.waitFx = Math.max(0, this.waitFx - dt)
     this.heroPx = this.animate(dt)
     this.fog.update(dt)
@@ -239,10 +274,40 @@ export class Game {
     this.monsters = this.monsters.filter((v) => !v.gone)
     if (!blows.length) return
     this.holdBlocked = true // under attack: no sleepwalking through it
-    for (const { hit, at } of blows) this.floaters.hit(hit, this.hero.x, this.hero.y, PALETTE.wound, at)
+    for (const { hit, at } of blows) {
+      this.floaters.hit(hit, this.hero.x, this.hero.y, PALETTE.wound, at)
+      if (hit.damage) this.heroFlash.push(-at)
+      this.impact(this.hero, hit, HERO_BLOOD, 0, 0, at, SHAKE_HURT)
+    }
     // Dropping at the first blow reads as a reaction; dying waits for the last one.
     const times = blows.map((b) => b.at)
-    this.health.hold(this.hero.dead ? Math.max(...times) : Math.min(...times))
+    const last = Math.max(...times)
+    this.health.hold(this.hero.dead ? last : Math.min(...times))
+    if (this.hero.dead) {
+      this.splatter(this.hero, HERO_BLOOD, 28, 90, last)
+      this.shake.add(SHAKE_DEATH, last)
+    }
+  }
+
+  /**
+   * Feedback for one blow landing `delay` seconds from now: a spray of `gore`
+   * thrown along the blow's direction and a camera kick, plus sparks on a crit
+   * or a puff of dust on a miss.
+   */
+  private impact(target: Vec, hit: Hit, gore: readonly string[], dx: number, dy: number, delay: number, kick = SHAKE_HIT) {
+    const at = spot(target.x, target.y)
+    if (!hit.damage) {
+      this.particles.burst({ ...at, colors: DUST, count: 3, speed: 25, dx, dy }, delay)
+      return
+    }
+    this.particles.burst({ ...at, colors: gore, count: hit.crit ? 14 : 7, speed: hit.crit ? 70 : 45, dx, dy }, delay)
+    if (hit.crit) this.particles.burst({ ...at, colors: SPARKS, count: 8, speed: 60, glow: true, life: 0.35 }, delay)
+    this.shake.add(hit.crit ? SHAKE_CRIT : kick, delay)
+  }
+
+  /** Whoever just died bursts apart in every direction. */
+  private splatter(target: Vec, gore: readonly string[], count: number, speed: number, delay: number) {
+    this.particles.burst({ ...spot(target.x, target.y), colors: gore, count, speed, life: 0.9 }, delay)
   }
 
   /**
@@ -311,8 +376,10 @@ export class Game {
 
   private render(alpha: number) {
     const { ctx } = this.screen
-    const camX = Math.round(lerp(this.prevCam.x, this.cam.x, alpha))
-    const camY = Math.round(lerp(this.prevCam.y, this.cam.y, alpha))
+    // Shake moves the world only: the HUD stays put.
+    const shake = this.shake.offset
+    const camX = Math.round(lerp(this.prevCam.x, this.cam.x, alpha)) + shake.x
+    const camY = Math.round(lerp(this.prevCam.y, this.cam.y, alpha)) + shake.y
     // Tile-space top-left of the hero, in screen pixels.
     const x = Math.round(lerp(this.prev.x, this.heroPx.x, alpha)) - camX
     const y = Math.round(lerp(this.prev.y, this.heroPx.y, alpha)) - camY
@@ -329,11 +396,21 @@ export class Game {
         draw: () =>
           this.fallen
             ? drawSprite(ctx, GRAVE_SPRITE, GRAVE_COLORS, x + SPRITE_X, y + SPRITE_Y)
-            : drawSprite(ctx, HERO_SPRITE, HERO_COLORS, x + SPRITE_X, y + SPRITE_Y, this.hero.facing < 0, hop),
+            : drawSprite(
+                ctx,
+                HERO_SPRITE,
+                HERO_COLORS,
+                x + SPRITE_X,
+                y + SPRITE_Y,
+                this.hero.facing < 0,
+                hop,
+                this.heroFlash.some((t) => t >= 0) ? PALETTE.bone : undefined,
+              ),
       },
       ...this.monsters.map((m) => ({ y: m.groundY, draw: () => m.draw(ctx, camX, camY, alpha, this.time) })),
     ]
     for (const c of creatures.sort((a, b) => a.y - b.y)) c.draw()
+    this.particles.draw(ctx, camX, camY, false)
 
     this.lighting.add(x + TILE / 2, y + TILE / 2, 96 * this.flicker, 1)
     for (const t of this.tiles.visibleTorches(camX, camY)) {
@@ -344,6 +421,7 @@ export class Game {
       this.lighting.add(t.x, t.y, 60 * f, 0.9 * lit)
     }
     this.lighting.apply(ctx)
+    this.particles.draw(ctx, camX, camY, true)
     if (!this.revealed) this.fog.draw(ctx, camX, camY)
 
     for (const m of this.monsters) m.drawStatus(ctx, camX, camY, alpha, this.time)
@@ -574,6 +652,15 @@ export class Game {
 }
 
 const WAIT: Intent = { kind: 'wait' }
+
+/** Burst origin for a creature on tile `tx`,`ty`: the middle of its sprite, falling back to its feet. */
+function spot(tx: number, ty: number) {
+  return {
+    x: tx * TILE + TILE / 2,
+    y: ty * TILE + SPRITE_Y + 4,
+    ground: ty * TILE + SPRITE_Y + 8,
+  }
+}
 
 /** First direction among the four that `test` reports, as a move intent. */
 function directionOf(test: (a: 'up' | 'down' | 'left' | 'right') => boolean): Intent | null {

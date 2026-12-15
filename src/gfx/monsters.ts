@@ -4,6 +4,7 @@ import { PALETTE as P } from '../palette'
 import type { Hit } from '../world/combat'
 import type { Monster, MonsterEvent, MonsterKind } from '../world/monsters'
 import { HealthBar } from './health'
+import { FLASH_TIME } from './juice'
 import { BUMP_TIME, type Colors, drawSprite, IMPACT_TIME, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './sprites'
 import { TILE } from './tileset'
 
@@ -60,6 +61,14 @@ const LOOKS: Record<MonsterKind, Look> = {
   },
 }
 
+/** What flies off each kind when struck: slime goo, rat and bat blood, bone chips. */
+export const GORE: Record<MonsterKind, readonly string[]> = {
+  slime: [P.mossLight, '#a9c48a', P.moss],
+  rat: [P.blood, '#8a7362', P.blood],
+  bat: [P.blood, '#6d4f8f', '#6d4f8f'],
+  skeleton: [P.bone, P.boneShade, P.bone],
+}
+
 type Segment =
   | { kind: 'step'; fromX: number; fromY: number; toX: number; toY: number; time: number }
   | { kind: 'lunge'; x: number; y: number; dx: number; dy: number; time: number }
@@ -84,6 +93,8 @@ export class MonsterView {
   private prevX: number
   private prevY: number
   private opacity = 0
+  /** Seconds since the last blow landed; negative while it is still on its way. */
+  private flash = Infinity
   private emote: { text: string; color: string; t: number } | null = null
 
   constructor(monster: Monster) {
@@ -137,6 +148,7 @@ export class MonsterView {
   /** The hero's blow lands in `delay` seconds: hold the bar (or the death) until then. */
   wound(delay: number) {
     this.health.hold(delay)
+    this.flash = -delay
   }
 
   /** Slain, and on screen as well: it only drops once the blow has landed. */
@@ -153,6 +165,7 @@ export class MonsterView {
     this.prevX = this.x
     this.prevY = this.y
     this.health.update(dt)
+    this.flash += dt
     if (this.dying) this.opacity = approach(this.opacity, 0, dt / DEATH_TIME)
     else this.opacity = approach(this.opacity, visible ? 1 : 0, dt / FADE_TIME)
     if (this.emote && (this.emote.t += dt / EMOTE_TIME) >= 1) this.emote = null
@@ -196,6 +209,7 @@ export class MonsterView {
       y + SPRITE_Y,
       monster.facing < 0,
       asleep ? 0 : look.hover,
+      this.flash >= 0 && this.flash < FLASH_TIME ? P.bone : undefined,
     )
     ctx.globalAlpha = 1
   }
