@@ -17,4 +17,8 @@ export const PALETTE = {
   woodLight: '#7a5538',
   moss: '#3f5a3a',
   mossLight: '#5f7d4a',
+  gold: '#e8b83f',
+  sky: '#4a8fc7',
+  skyLight: '#8ccbf0',
+  life: '#8fe07a',
 }

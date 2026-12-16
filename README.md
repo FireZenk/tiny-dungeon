@@ -15,7 +15,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 - [x] Enemies with chase AI — slimes, rat packs, erratic bats and stubborn skeletons, each with its own speed and senses; they sleep or patrol until they notice you, flood-fill their way to you (fanning out around each other to surround), and hunt where they *last saw* you, so slipping through a door can shake them off
 - [x] Combat, HP and floating damage numbers — walk into a monster to hit it, with misses, double-damage crits and guaranteed-crit sneak attacks on anything asleep; blows play out in order with numbers popping as they land, health bars that trail what you just lost, slow regeneration and permadeath
 - [x] Juice — screen shake, hit flash, particles — trauma-based camera shake (squared, smooth-noise, world only so the HUD stays still, off under `prefers-reduced-motion`), sprites that flash white the instant a blow lands, and pixel particles timed to each impact: goo, blood and bone chips sprayed along the blow, glowing sparks on crits, dust on misses and wall bumps, and a full burst when anything dies
-- [ ] Items, potions and inventory
+- [x] Items, potions and inventory — loot scattered through the rooms and dropped by slain monsters, picked up by walking over it: gold and whetstones (+1 damage) count at once, while healing potions, swiftness potions (double speed for 20 moves) and rare elixirs of vigor (+4 max HP and a full heal) go into a six-slot pack of stacks; drinking costs a turn, potions glow faintly in the dark, loot glints on the floor and the minimap, and every pickup and sip gets sparkles, numbers and a one-line message
 - [ ] Stairs, multiple floors, difficulty scaling
 - [ ] HUD, title / game-over screens and SFX
 - [ ] Live demo on GitHub Pages
@@ -26,11 +26,13 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 |---|---|
 | Arrows / WASD / Numpad | Step one tile (hold to keep walking); walk into a monster to attack it |
 | Space / . / Numpad 5 | Wait a turn |
+| Walk over loot | Pick it up |
+| 1–6 | Use the item in that pack slot |
 | M | Toggle floor minimap |
 | V | Toggle fog of war (reveals the whole floor) |
 | N | Generate a new dungeon |
 | T | Toggle tileset viewer |
-| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, kills, seed, explored %, foes, scale) |
+| F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, kills, gold, damage, speed, items, seed, explored %, foes, scale) |
 | P / Esc | Pause |
 
 ## Stack

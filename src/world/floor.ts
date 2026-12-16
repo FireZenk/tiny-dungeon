@@ -2,6 +2,7 @@ import { mulberry32 } from '../engine/math'
 import { center, type Dungeon, type Point } from './bsp'
 import { Vision } from './fov'
 import { Hero } from './hero'
+import { type Item, rollDrop, spawnItems } from './items'
 import { type Monster, spawnMonsters } from './monsters'
 
 /**
@@ -13,6 +14,7 @@ export class Floor {
   readonly vision: Vision
   readonly hero: Hero
   readonly monsters: Monster[]
+  readonly items: Item[]
   /** Seeded like the dungeon: same seed and same moves, same monster behavior. */
   readonly rand: () => number
 
@@ -23,6 +25,7 @@ export class Floor {
     this.hero = new Hero(this, dungeon.start.x, dungeon.start.y)
     this.vision.look(this.hero.x, this.hero.y)
     this.monsters = spawnMonsters(this)
+    this.items = spawnItems(this)
   }
 
   get map() {
@@ -33,10 +36,22 @@ export class Floor {
     return this.monsters.find((m) => m.x === x && m.y === y) ?? null
   }
 
-  /** Take a slain monster off the floor, freeing its tile. */
+  itemAt(x: number, y: number) {
+    return this.items.find((it) => it.x === x && it.y === y) ?? null
+  }
+
+  /** Take a slain monster off the floor, freeing its tile; it may leave loot behind. */
   bury(monster: Monster) {
     const i = this.monsters.indexOf(monster)
     if (i >= 0) this.monsters.splice(i, 1)
+    const loot = rollDrop(this.rand, monster.x, monster.y)
+    if (loot && !this.itemAt(loot.x, loot.y)) this.items.push(loot)
+  }
+
+  /** Lift an item off the floor. */
+  pickUp(item: Item) {
+    const i = this.items.indexOf(item)
+    if (i >= 0) this.items.splice(i, 1)
   }
 
   occupied(x: number, y: number) {

@@ -1,12 +1,13 @@
 import { drawText, drawTextCentered, textWidth } from './engine/font'
 import { GameLoop } from './engine/loop'
-import { Input } from './engine/input'
+import { Input, SLOT_ACTIONS } from './engine/input'
 import { clamp, easeOutQuad, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
 import { Floaters } from './gfx/floaters'
 import { Fog } from './gfx/fog'
 import { FLASH_TIME, Particles, Shake } from './gfx/juice'
 import { HealthBar } from './gfx/health'
+import { drawIcon, drawItem, ITEM_LOOKS } from './gfx/items'
 import { Lighting } from './gfx/lighting'
 import { type Blow, GORE, MonsterView } from './gfx/monsters'
 import { TileRenderer } from './gfx/renderer'
@@ -17,6 +18,7 @@ import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
 import type { Hit } from './world/combat'
 import { Floor } from './world/floor'
 import type { Intent } from './world/hero'
+import { type Item, type ItemKind, ITEMS, PACK_SLOTS } from './world/items'
 import { T } from './world/tilemap'
 import { TurnScheduler } from './world/turns'
 
@@ -26,6 +28,7 @@ const WAIT_FX_TIME = 0.7
 const BLOW_GAP = 0.08 // between attackers, so a mob's hits can be told apart
 const DEATH_FADE = 0.6 // seconds for the "you died" veil to settle
 const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
+const TOAST_TIME = 2.4 // seconds a message stays up (the last 0.5 fading)
 
 // Screen-shake trauma per kind of impact (0 to 1, felt as its square).
 const SHAKE_BUMP = 0.12
@@ -38,6 +41,7 @@ const SHAKE_DEATH = 0.7
 const SPARKS = [PALETTE.flame, PALETTE.ember, PALETTE.bone] as const
 const DUST = [PALETTE.stoneEdge, PALETTE.iron, PALETTE.boneShade] as const
 const HERO_BLOOD = [PALETTE.blood, PALETTE.wound, PALETTE.blood] as const
+const SWIFT_TRAIL = [PALETTE.sky, PALETTE.skyLight] as const
 
 /** Tween currently playing on the hero sprite. Logic is already resolved. */
 type HeroAnim =
@@ -110,6 +114,7 @@ export class Game {
   private waitFx = 0
   private deathFx = 0 // seconds since the hero visibly fell
   private heroFlash: number[] = [] // seconds since each blow on the hero (negative: incoming)
+  private toast: { text: string; color: string; t: number } | null = null
 
   // Previous and current pixel state, interpolated on render.
   private prev: Vec = { x: 0, y: 0 }
@@ -167,6 +172,7 @@ export class Game {
     this.shake.clear()
     this.particles.clear()
     this.heroFlash = []
+    this.toast = null
     this.tiles.setMap(dungeon.map)
     this.fog.reset(this.vision)
     this.turns.clear()
@@ -211,6 +217,16 @@ export class Game {
       if (e.kind === 'step') {
         this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
         delay = STEP_TIME
+        // Swiftness leaves a cold shimmer where the hero just was.
+        if (this.hero.swift > 0) {
+          this.particles.burst({ ...spot(e.fromX, e.fromY), colors: SWIFT_TRAIL, count: 3, speed: 10, gravity: false, glow: true, life: 0.4 })
+        }
+      } else if (e.kind === 'pickup') {
+        this.onPickup(e.item, e.taken, delay)
+      } else if (e.kind === 'quaff') {
+        this.anim = { kind: 'rest', t: 0 }
+        delay = STEP_TIME
+        this.onQuaff(e.item, e.healed)
       } else if (e.kind === 'attack') {
         this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
         this.holdBlocked = true // every swing is a deliberate key press
@@ -233,7 +249,7 @@ export class Game {
           IMPACT_TIME,
         )
         this.shake.add(SHAKE_BUMP, IMPACT_TIME)
-      } else {
+      } else if (e.kind === 'wait') {
         this.anim = { kind: 'rest', t: 0 } // paces held waits like walking
         this.waitFx = WAIT_FX_TIME
       }
@@ -246,6 +262,7 @@ export class Game {
     this.shake.update(dt)
     this.heroFlash = this.heroFlash.map((t) => t + dt).filter((t) => t < FLASH_TIME)
     this.waitFx = Math.max(0, this.waitFx - dt)
+    if (this.toast && (this.toast.t += dt) >= TOAST_TIME) this.toast = null
     this.heroPx = this.animate(dt)
     this.fog.update(dt)
 
@@ -310,6 +327,45 @@ export class Game {
     this.particles.burst({ ...spot(target.x, target.y), colors: gore, count, speed, life: 0.9 }, delay)
   }
 
+  /** A line of text over the pack bar, replacing whatever was there. */
+  private say(text: string, color: string = PALETTE.bone) {
+    this.toast = { text, color, t: 0 }
+  }
+
+  /** Loot underfoot, felt once the step lands: a glint, a number, a message. */
+  private onPickup(item: Item, taken: boolean, delay: number) {
+    const look = ITEM_LOOKS[item.kind]
+    const { name } = ITEMS[item.kind]
+    if (!taken) {
+      this.say(`PACK FULL - ${name} LEFT BEHIND`, PALETTE.dim)
+      return
+    }
+    this.particles.burst(
+      { ...spot(item.x, item.y), colors: [look.tint, PALETTE.bone], count: 8, speed: 30, gravity: false, glow: true, life: 0.5 },
+      delay,
+    )
+    if (item.kind === 'gold') {
+      this.floaters.text(`+${item.amount}`, item.x, item.y, PALETTE.gold, delay)
+      this.say(`${item.amount} GOLD`, PALETTE.gold)
+    } else if (item.kind === 'whetstone') {
+      const [min, max] = this.hero.damage
+      this.say(`WHETSTONE - YOUR BLADE HITS ${min}-${max}`, look.tint)
+    } else {
+      this.say(`GOT A ${name}`, look.tint)
+    }
+  }
+
+  /** Drinking from the pack: bubbles rise, and the effect is spelled out. */
+  private onQuaff(kind: ItemKind, healed: number) {
+    const look = ITEM_LOOKS[kind]
+    const { x, y } = this.hero
+    this.particles.burst({ ...spot(x, y), colors: [look.tint, PALETTE.bone], count: 12, speed: 25, gravity: false, glow: true, life: 0.7 })
+    if (healed) this.floaters.text(`+${healed}`, x, y, PALETTE.life)
+    if (kind === 'potion') this.say(healed ? 'YOUR WOUNDS CLOSE' : 'YOU FEEL NO DIFFERENT', look.tint)
+    else if (kind === 'elixir') this.say(`VIGOR! MAX HP NOW ${this.hero.maxHp}`, look.tint)
+    else this.say('THE WORLD SLOWS DOWN AROUND YOU', look.tint)
+  }
+
   /**
    * Turn keys into at most one buffered intent. A fresh press always wins (and
    * can be queued mid-tween, so fast tapping feels responsive); holding a key
@@ -317,6 +373,13 @@ export class Game {
    */
   private readIntent(dt: number) {
     const { input } = this
+    const slot = SLOT_ACTIONS.findIndex((a) => input.pressed(a))
+    if (slot >= 0) {
+      if (this.hero.pack.slots[slot]) this.buffered = { kind: 'use', slot }
+      else this.say(`SLOT ${slot + 1} IS EMPTY`, PALETTE.dim)
+      this.holdBlocked = true
+      return
+    }
     const fresh = directionOf((a) => input.pressed(a)) ?? (input.pressed('wait') ? WAIT : null)
     if (fresh) {
       this.buffered = fresh
@@ -388,6 +451,8 @@ export class Game {
     ctx.fillStyle = PALETTE.void
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
     this.tiles.draw(ctx, camX, camY, this.time, this.revealed ? null : this.vision)
+    const loot = this.visibleItems(camX, camY)
+    for (const { item, x: ix, y: iy } of loot) drawItem(ctx, item, ix, iy, this.time)
     if (this.awaitingInput()) this.drawTurnCursor(ctx, x, y)
     // Back to front, so whoever stands lower on screen overlaps the rest.
     const creatures = [
@@ -420,6 +485,12 @@ export class Game {
       const f = 1 + 0.06 * Math.sin(this.time * 11 + t.seed) + 0.04 * Math.sin(this.time * 27 + t.seed * 3)
       this.lighting.add(t.x, t.y, 60 * f, 0.9 * lit)
     }
+    // Potions in sight shine faintly through the gloom.
+    for (const { item, x: ix, y: iy } of loot) {
+      if (ITEM_LOOKS[item.kind].glow && (this.revealed || this.vision.sees(item.x, item.y))) {
+        this.lighting.add(ix + TILE / 2, iy + TILE / 2 + 2, 18 * this.flicker, 0.35)
+      }
+    }
     this.lighting.apply(ctx)
     this.particles.draw(ctx, camX, camY, true)
     if (!this.revealed) this.fog.draw(ctx, camX, camY)
@@ -429,12 +500,13 @@ export class Game {
     if (this.waitFx > 0) this.drawWaitFx(ctx, x, y)
     if (this.fallen) this.drawFallen(ctx)
     this.drawHealth(ctx)
+    this.drawPack(ctx)
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
     const turn = `TURN ${this.turns.tick}`
     drawText(ctx, turn, VIEW_W - textWidth(turn) - 4, 4, PALETTE.ember)
     drawTextCentered(
       ctx,
-      'WASD MOVE/ATTACK  -  SPACE WAIT  -  M MAP  -  N NEW  -  T TILES  -  P PAUSE',
+      'WASD MOVE/ATTACK  -  SPACE WAIT  -  1-6 USE  -  M MAP  -  N NEW  -  P PAUSE',
       VIEW_W / 2,
       VIEW_H - 9,
       PALETTE.dim,
@@ -465,6 +537,57 @@ export class Game {
     drawText(ctx, `${hp}/${this.hero.maxHp}`, 58, 4, PALETTE.bone)
   }
 
+  /** Items on explored ground inside the view, with their tile's screen position. */
+  private visibleItems(camX: number, camY: number) {
+    return this.floor.items
+      .filter((item) => this.revealed || this.vision.knows(item.x, item.y))
+      .map((item) => ({ item, x: item.x * TILE - camX, y: item.y * TILE - camY }))
+      .filter(({ x, y }) => x > -TILE && y > -TILE && x < VIEW_W && y < VIEW_H)
+  }
+
+  /**
+   * Gold and swiftness under the health bar; the pack as a row of numbered
+   * slots along the bottom, with the latest message floating over it.
+   */
+  private drawPack(ctx: CanvasRenderingContext2D) {
+    const { hero } = this
+    drawText(ctx, 'GOLD', 4, 12, PALETTE.ember)
+    drawText(ctx, `${hero.gold}`, 22, 12, PALETTE.gold)
+    if (hero.swift > 0) {
+      const fading = hero.swift <= 4 && Math.sin(this.time * 10) < 0
+      drawText(ctx, `SWIFT ${hero.swift}`, 4, 20, fading ? PALETTE.sky : PALETTE.skyLight)
+    }
+
+    const cell = 12
+    const gap = 2
+    const w = PACK_SLOTS * cell + (PACK_SLOTS - 1) * gap
+    const ox = Math.round((VIEW_W - w) / 2)
+    const oy = VIEW_H - 31
+    for (let i = 0; i < PACK_SLOTS; i++) {
+      const x = ox + i * (cell + gap)
+      const slot = hero.pack.slots[i]
+      ctx.fillStyle = PALETTE.stoneEdge
+      ctx.fillRect(x - 1, oy - 1, cell + 2, cell + 2)
+      ctx.fillStyle = 'rgba(13, 11, 20, 0.85)'
+      ctx.fillRect(x, oy, cell, cell)
+      drawText(ctx, `${i + 1}`, x + 4, oy + cell + 2, slot ? PALETTE.ember : PALETTE.stoneEdge)
+      if (!slot) continue
+      drawIcon(ctx, slot.kind, x + 2, oy + 2)
+      if (slot.count > 1) {
+        const n = `${slot.count}`
+        drawText(ctx, n, x + cell - 3, oy + cell - 4, PALETTE.void)
+        drawText(ctx, n, x + cell - 4, oy + cell - 5, PALETTE.bone)
+      }
+    }
+
+    if (this.toast) {
+      const { text, color, t } = this.toast
+      ctx.globalAlpha = Math.min(1, (TOAST_TIME - t) * 2)
+      drawTextCentered(ctx, text.toUpperCase(), VIEW_W / 2, oy - 10, color)
+      ctx.globalAlpha = 1
+    }
+  }
+
   /** The end of the road: dim the dungeon and offer another one. */
   private drawFallen(ctx: CanvasRenderingContext2D) {
     const k = Math.min(1, this.deathFx / DEATH_FADE)
@@ -473,7 +596,7 @@ export class Game {
     ctx.fillStyle = 'rgba(13, 11, 20, 0.6)'
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
     drawTextCentered(ctx, 'YOU DIED', VIEW_W / 2, 48, PALETTE.blood, 3)
-    const score = `${kills} ${kills === 1 ? 'KILL' : 'KILLS'} IN ${this.turns.tick} TURNS`
+    const score = `${kills} ${kills === 1 ? 'KILL' : 'KILLS'}  -  ${this.hero.gold} GOLD  -  ${this.turns.tick} TURNS`
     drawTextCentered(ctx, score, VIEW_W / 2, 118, PALETTE.bone)
     drawTextCentered(ctx, 'PRESS N FOR A NEW DUNGEON', VIEW_W / 2, 130, PALETTE.ember)
     ctx.globalAlpha = 1
@@ -554,6 +677,12 @@ export class Game {
 
     ctx.globalAlpha = 1
 
+    // Loot already spotted glints gold.
+    ctx.fillStyle = PALETTE.gold
+    for (const item of this.floor.items) {
+      if (revealed || vision.knows(item.x, item.y)) ctx.fillRect(ox + item.x * s, oy + item.y * s, s, s)
+    }
+
     // Monsters in sight: pale while calm, glowing once they are after you.
     for (const m of this.floor.monsters) {
       if (!revealed && !vision.sees(m.x, m.y)) continue
@@ -614,7 +743,9 @@ export class Game {
       `TURN ${this.turns.tick}`,
       `ENERGY ${hero.energy}`,
       `STEPS ${hero.steps}  BUMPS ${hero.bumps}`,
-      `KILLS ${hero.kills}`,
+      `KILLS ${hero.kills}  GOLD ${hero.gold}`,
+      `DMG ${hero.damage[0]}-${hero.damage[1]}  SPEED ${hero.speed}`,
+      `ITEMS ${this.floor.items.length}  PACK ${hero.pack.slots.length}/${PACK_SLOTS}`,
       `SEED ${seedLabel(this.dungeon.seed)}`,
       `SEEN ${Math.floor(this.vision.progress * 100)}%${this.revealed ? ' (NO FOG)' : ''}`,
       `FOES ${monsters.length}  HUNTING ${monsters.filter((m) => m.mood === 'hunt').length}`,

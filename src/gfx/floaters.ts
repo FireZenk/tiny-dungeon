@@ -31,11 +31,15 @@ export class Floaters {
 
   /** Show a hit on the creature at tile `tx`,`ty`, `delay` seconds from now. */
   hit({ damage, crit }: Hit, tx: number, ty: number, color: string, delay: number) {
-    const scale = crit ? 2 : 1
+    this.text(damage ? `${damage}` : 'MISS', tx, ty, damage ? color : P.boneShade, delay, crit ? 2 : 1)
+  }
+
+  /** Any short text popping out of tile `tx`,`ty`: healing, pickups. */
+  text(text: string, tx: number, ty: number, color: string, delay = 0, scale = 1) {
     this.side = this.side === 1 ? -1 : 1
     this.items.push({
-      text: damage ? `${damage}` : 'MISS',
-      color: damage ? color : P.boneShade,
+      text,
+      color,
       scale,
       x: tx * TILE + TILE / 2,
       y: ty * TILE + 4 - GLYPH_H * scale, // just over the sprite's head

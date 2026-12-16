@@ -1,5 +1,21 @@
 /** Keyboard state: `down` = held right now, `pressed` = went down this update. */
-export type Action = 'up' | 'down' | 'left' | 'right' | 'wait' | 'debug' | 'pause' | 'tiles' | 'map' | 'fog' | 'regen'
+export type Action =
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right'
+  | 'wait'
+  | 'debug'
+  | 'pause'
+  | 'tiles'
+  | 'map'
+  | 'fog'
+  | 'regen'
+  | SlotAction
+
+/** Number row 1-6: use whatever sits in that pack slot. */
+export type SlotAction = 'slot1' | 'slot2' | 'slot3' | 'slot4' | 'slot5' | 'slot6'
+export const SLOT_ACTIONS: readonly SlotAction[] = ['slot1', 'slot2', 'slot3', 'slot4', 'slot5', 'slot6']
 
 const BINDINGS: Record<string, Action> = {
   ArrowUp: 'up',
@@ -25,6 +41,12 @@ const BINDINGS: Record<string, Action> = {
   KeyM: 'map',
   KeyV: 'fog',
   KeyN: 'regen',
+  Digit1: 'slot1',
+  Digit2: 'slot2',
+  Digit3: 'slot3',
+  Digit4: 'slot4',
+  Digit5: 'slot5',
+  Digit6: 'slot6',
 }
 
 export class Input {
