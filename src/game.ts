@@ -14,8 +14,9 @@ import { TileRenderer } from './gfx/renderer'
 import { BUMP_TIME, drawSprite, IMPACT_TIME, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './gfx/sprites'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
-import { type Dungeon, generateDungeon, randomSeed } from './world/bsp'
+import { generateDungeon, randomSeed } from './world/bsp'
 import type { Hit } from './world/combat'
+import { danger, floorName, floorSeed } from './world/depth'
 import { Floor } from './world/floor'
 import type { Intent } from './world/hero'
 import { type Item, type ItemKind, ITEMS, PACK_SLOTS } from './world/items'
@@ -29,6 +30,13 @@ const BLOW_GAP = 0.08 // between attackers, so a mob's hits can be told apart
 const DEATH_FADE = 0.6 // seconds for the "you died" veil to settle
 const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
 const TOAST_TIME = 2.4 // seconds a message stays up (the last 0.5 fading)
+
+// Going down the stairs: the step lands, the world fades to black, the floor
+// name holds for a beat, then the new floor fades in.
+const DESCENT_FADE = 0.45
+const DESCENT_HOLD = 0.9
+const DESCENT_SWAP = STEP_TIME + DESCENT_FADE
+const DESCENT_END = DESCENT_SWAP + DESCENT_HOLD + DESCENT_FADE
 
 // Screen-shake trauma per kind of impact (0 to 1, felt as its square).
 const SHAKE_BUMP = 0.12
@@ -115,6 +123,11 @@ export class Game {
   private deathFx = 0 // seconds since the hero visibly fell
   private heroFlash: number[] = [] // seconds since each blow on the hero (negative: incoming)
   private toast: { text: string; color: string; t: number } | null = null
+  /** Seed of the whole run: every floor below is derived from it. */
+  private runSeed = 0
+  /** Seconds into a trip down the stairs, or null while on solid ground. */
+  private descent: number | null = null
+  private stairsSpotted = false
 
   // Previous and current pixel state, interpolated on render.
   private prev: Vec = { x: 0, y: 0 }
@@ -130,7 +143,7 @@ export class Game {
 
   constructor(parent: HTMLElement) {
     this.screen = new Screen(parent)
-    this.enterDungeon(generateDungeon(seedFromUrl() ?? randomSeed()))
+    this.newRun(seedFromUrl() ?? randomSeed())
     this.loop = new GameLoop({
       update: (dt) => this.update(dt),
       render: (alpha) => this.render(alpha),
@@ -163,9 +176,27 @@ export class Game {
     return this.floor.vision
   }
 
-  /** Bake a freshly generated floor, drop everyone in and snap the camera. */
-  private enterDungeon(dungeon: Dungeon) {
-    this.floor = new Floor(dungeon, SIGHT_RADIUS)
+  private get depth() {
+    return this.floor.depth
+  }
+
+  /** A whole new descent from floor 1, with a fresh hero. */
+  private newRun(seed: number) {
+    this.runSeed = seed
+    this.turns.clear()
+    this.enterFloor(1)
+    // Shareable: the URL hash always holds the run's seed.
+    history.replaceState(null, '', `#${seedLabel(seed)}`)
+  }
+
+  /**
+   * Bake floor `depth` of the run, drop everyone in and snap the camera. Below
+   * floor 1 the current hero walks in with everything they carry.
+   */
+  private enterFloor(depth: number) {
+    const { w, h } = danger(depth)
+    const dungeon = generateDungeon(floorSeed(this.runSeed, depth), { w, h })
+    this.floor = new Floor(dungeon, SIGHT_RADIUS, depth, depth > 1 ? this.hero : null)
     this.monsters = this.floor.monsters.map((m) => new MonsterView(m))
     this.health = new HealthBar(this.hero)
     this.floaters.clear()
@@ -175,19 +206,52 @@ export class Game {
     this.toast = null
     this.tiles.setMap(dungeon.map)
     this.fog.reset(this.vision)
-    this.turns.clear()
+    this.turns.clear(false)
     this.turns.add(this.hero)
     for (const m of this.floor.monsters) this.turns.add(m)
     this.anim = null
     this.buffered = null
     this.waitFx = 0
     this.deathFx = 0
+    this.descent = null
+    this.stairsSpotted = false
     this.heroPx = { x: this.hero.x * TILE, y: this.hero.y * TILE }
     this.prev = { ...this.heroPx }
     this.cam = this.cameraTarget()
     this.prevCam = { ...this.cam }
-    // Shareable: the URL hash always holds the current seed.
-    history.replaceState(null, '', `#${seedLabel(dungeon.seed)}`)
+  }
+
+  /**
+   * Play out a trip down the stairs. The new floor is swapped in while the
+   * screen is black; a parting blow that kills the hero calls the trip off.
+   */
+  private updateDescent(dt: number) {
+    if (this.descent === null) return
+    if (this.hero.dead) {
+      this.descent = null
+      return
+    }
+    const before = this.descent
+    this.descent += dt
+    if (before < DESCENT_SWAP && this.descent >= DESCENT_SWAP) {
+      const t = this.descent
+      this.enterFloor(this.depth + 1)
+      this.descent = t
+      this.holdBlocked = true
+      const { x, y } = this.hero
+      this.particles.burst({ ...spot(x, y), colors: DUST, count: 10, speed: 35 }, DESCENT_HOLD + DESCENT_FADE / 2)
+      // Only start the message's clock once the black has lifted enough to read it.
+      this.say(`FLOOR ${this.depth} - THE MONSTERS HERE ARE TOUGHER`, PALETTE.ember, DESCENT_HOLD + DESCENT_FADE)
+    }
+    if (this.descent >= DESCENT_END) this.descent = null
+  }
+
+  /** The first glimpse of the way down gets a word. */
+  private watchStairs() {
+    const { stairs } = this.dungeon
+    if (this.stairsSpotted || !this.vision.sees(stairs.x, stairs.y)) return
+    this.stairsSpotted = true
+    this.say('YOU SPOT THE STAIRS DOWN', PALETTE.flame)
   }
 
   private update(dt: number) {
@@ -196,14 +260,14 @@ export class Game {
     if (input.pressed('tiles')) this.showTileset = !this.showTileset
     if (input.pressed('map')) this.showMap = !this.showMap
     if (input.pressed('fog')) this.revealed = !this.revealed
-    if (input.pressed('regen')) this.enterDungeon(generateDungeon(randomSeed()))
+    if (input.pressed('regen')) this.newRun(randomSeed())
     if (input.pressed('pause')) this.loop.paused = true
 
     this.time += dt
     this.prev = { ...this.heroPx }
     this.prevCam = { ...this.cam }
 
-    if (!this.showTileset && !this.showMap && !this.hero.dead) this.readIntent(dt)
+    if (!this.showTileset && !this.showMap && !this.hero.dead && this.descent === null) this.readIntent(dt)
 
     // Hand the plan to the hero only once the previous tween has landed, so
     // the sprite never lags behind the simulation by more than one step.
@@ -252,9 +316,15 @@ export class Game {
       } else if (e.kind === 'wait') {
         this.anim = { kind: 'rest', t: 0 } // paces held waits like walking
         this.waitFx = WAIT_FX_TIME
+      } else if (e.kind === 'stairs') {
+        this.descent = 0
+        this.buffered = null
+        this.holdBlocked = true
       }
     }
     this.updateMonsters(dt, delay)
+    this.updateDescent(dt)
+    this.watchStairs()
     this.health.update(dt)
     if (this.fallen) this.deathFx += dt
     this.floaters.update(dt)
@@ -327,9 +397,9 @@ export class Game {
     this.particles.burst({ ...spot(target.x, target.y), colors: gore, count, speed, life: 0.9 }, delay)
   }
 
-  /** A line of text over the pack bar, replacing whatever was there. */
-  private say(text: string, color: string = PALETTE.bone) {
-    this.toast = { text, color, t: 0 }
+  /** A line of text over the pack bar, replacing whatever was there; its clock starts after `delay` seconds. */
+  private say(text: string, color: string = PALETTE.bone, delay = 0) {
+    this.toast = { text, color, t: -delay }
   }
 
   /** Loot underfoot, felt once the step lands: a glint, a number, a message. */
@@ -485,6 +555,12 @@ export class Game {
       const f = 1 + 0.06 * Math.sin(this.time * 11 + t.seed) + 0.04 * Math.sin(this.time * 27 + t.seed * 3)
       this.lighting.add(t.x, t.y, 60 * f, 0.9 * lit)
     }
+    // The way down smoulders, so it can be picked out across a dark room.
+    const { stairs } = this.dungeon
+    if (this.revealed || this.vision.sees(stairs.x, stairs.y)) {
+      const glow = 1 + 0.15 * Math.sin(this.time * 3)
+      this.lighting.add(stairs.x * TILE - camX + TILE / 2, stairs.y * TILE - camY + TILE / 2, 26 * glow, 0.5)
+    }
     // Potions in sight shine faintly through the gloom.
     for (const { item, x: ix, y: iy } of loot) {
       if (ITEM_LOOKS[item.kind].glow && (this.revealed || this.vision.sees(item.x, item.y))) {
@@ -504,6 +580,8 @@ export class Game {
     drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
     const turn = `TURN ${this.turns.tick}`
     drawText(ctx, turn, VIEW_W - textWidth(turn) - 4, 4, PALETTE.ember)
+    const depth = `FLOOR ${this.depth}`
+    drawText(ctx, depth, VIEW_W - textWidth(depth) - 4, 12, PALETTE.bone)
     drawTextCentered(
       ctx,
       'WASD MOVE/ATTACK  -  SPACE WAIT  -  1-6 USE  -  M MAP  -  N NEW  -  P PAUSE',
@@ -515,6 +593,7 @@ export class Game {
     if (this.showMap) this.drawMinimap(ctx)
     if (this.showTileset) this.drawTileset(ctx)
     if (this.showDebug) this.drawDebug(ctx, x + camX, y + camY, camX, camY)
+    if (this.descent !== null) this.drawDescent(ctx, this.descent)
     if (this.loop.paused) this.drawPaused(ctx)
   }
 
@@ -596,9 +675,29 @@ export class Game {
     ctx.fillStyle = 'rgba(13, 11, 20, 0.6)'
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
     drawTextCentered(ctx, 'YOU DIED', VIEW_W / 2, 48, PALETTE.blood, 3)
-    const score = `${kills} ${kills === 1 ? 'KILL' : 'KILLS'}  -  ${this.hero.gold} GOLD  -  ${this.turns.tick} TURNS`
+    const score = `FLOOR ${this.depth}  -  ${kills} ${kills === 1 ? 'KILL' : 'KILLS'}  -  ${this.hero.gold} GOLD  -  ${this.turns.tick} TURNS`
     drawTextCentered(ctx, score, VIEW_W / 2, 118, PALETTE.bone)
     drawTextCentered(ctx, 'PRESS N FOR A NEW DUNGEON', VIEW_W / 2, 130, PALETTE.ember)
+    ctx.globalAlpha = 1
+  }
+
+  /**
+   * Down the stairs: black closes in, the new floor's number and name hold for
+   * a beat, then the black lifts on the floor below.
+   */
+  private drawDescent(ctx: CanvasRenderingContext2D, t: number) {
+    const veil =
+      t < STEP_TIME ? 0 : t < DESCENT_SWAP ? (t - STEP_TIME) / DESCENT_FADE : t < DESCENT_SWAP + DESCENT_HOLD ? 1 : (DESCENT_END - t) / DESCENT_FADE
+    if (veil <= 0) return
+    ctx.globalAlpha = clamp(veil, 0, 1)
+    ctx.fillStyle = PALETTE.void
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
+    if (t >= DESCENT_SWAP) {
+      // The title rises a couple of pixels as it settles in.
+      const rise = Math.round(2 * (1 - clamp((t - DESCENT_SWAP) / 0.3, 0, 1)))
+      drawTextCentered(ctx, `FLOOR ${this.depth}`, VIEW_W / 2, 68 + rise, PALETTE.flame, 3)
+      drawTextCentered(ctx, floorName(this.depth), VIEW_W / 2, 94 + rise, PALETTE.ember)
+    }
     ctx.globalAlpha = 1
   }
 
@@ -636,7 +735,7 @@ export class Game {
    * leaves that shaped it.
    */
   private drawMinimap(ctx: CanvasRenderingContext2D) {
-    const { map, leaves, rooms, seed } = this.dungeon
+    const { map, leaves, rooms } = this.dungeon
     const { vision, revealed } = this
     const s = 2
     const w = map.w * s
@@ -647,7 +746,7 @@ export class Game {
     ctx.fillStyle = 'rgba(13, 11, 20, 0.92)'
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
     const summary = revealed ? `${rooms.length} ROOMS` : `${Math.floor(vision.progress * 100)}% EXPLORED`
-    drawTextCentered(ctx, `SEED ${seedLabel(seed)}  -  ${summary}`, VIEW_W / 2, oy - 10, PALETTE.ember)
+    drawTextCentered(ctx, `FLOOR ${this.depth}  -  SEED ${seedLabel(this.runSeed)}  -  ${summary}`, VIEW_W / 2, oy - 10, PALETTE.ember)
 
     ctx.fillStyle = PALETTE.stoneDark
     for (const leaf of revealed ? leaves : []) {
@@ -746,7 +845,8 @@ export class Game {
       `KILLS ${hero.kills}  GOLD ${hero.gold}`,
       `DMG ${hero.damage[0]}-${hero.damage[1]}  SPEED ${hero.speed}`,
       `ITEMS ${this.floor.items.length}  PACK ${hero.pack.slots.length}/${PACK_SLOTS}`,
-      `SEED ${seedLabel(this.dungeon.seed)}`,
+      `FLOOR ${this.depth}  SEED ${seedLabel(this.runSeed)}`,
+      `FLOOR SEED ${seedLabel(this.dungeon.seed)}`,
       `SEEN ${Math.floor(this.vision.progress * 100)}%${this.revealed ? ' (NO FOG)' : ''}`,
       `FOES ${monsters.length}  HUNTING ${monsters.filter((m) => m.mood === 'hunt').length}`,
       `SCALE ${this.screen.scale}X`,

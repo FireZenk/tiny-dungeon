@@ -22,15 +22,17 @@ interface Species {
   erratic: number
   /** Largest group that spawns together. */
   pack: number
-  /** Relative spawn frequency. */
+  /** Relative spawn frequency on floor 1. */
   weight: number
+  /** Added to `weight` per floor below the first: some things live deeper. */
+  deeper: number
 }
 
 export const SPECIES: Record<MonsterKind, Species> = {
-  slime: { hp: 9, damage: [2, 3], evasion: 0, speed: 50, alertness: 0.6, memory: 4, erratic: 0, pack: 1, weight: 4 },
-  rat: { hp: 4, damage: [1, 2], evasion: 0.05, speed: 100, alertness: 0.9, memory: 6, erratic: 0.1, pack: 3, weight: 3 },
-  bat: { hp: 5, damage: [1, 2], evasion: 0.2, speed: 150, alertness: 0.8, memory: 5, erratic: 0.45, pack: 2, weight: 2 },
-  skeleton: { hp: 13, damage: [2, 5], evasion: 0, speed: 75, alertness: 0.7, memory: 14, erratic: 0, pack: 1, weight: 2 },
+  slime: { hp: 9, damage: [2, 3], evasion: 0, speed: 50, alertness: 0.6, memory: 4, erratic: 0, pack: 1, weight: 4, deeper: -0.6 },
+  rat: { hp: 4, damage: [1, 2], evasion: 0.05, speed: 100, alertness: 0.9, memory: 6, erratic: 0.1, pack: 3, weight: 3, deeper: 0 },
+  bat: { hp: 5, damage: [1, 2], evasion: 0.2, speed: 150, alertness: 0.8, memory: 5, erratic: 0.45, pack: 2, weight: 2, deeper: 0.3 },
+  skeleton: { hp: 13, damage: [2, 5], evasion: 0, speed: 75, alertness: 0.7, memory: 14, erratic: 0, pack: 1, weight: 2, deeper: 0.8 },
 }
 
 /** What a monster just did, for the renderer to animate. */
@@ -74,8 +76,10 @@ export class Monster implements Actor, Fighter {
     this.name = kind
     this.species = SPECIES[kind]
     this.speed = this.species.speed
-    this.hp = this.maxHp = this.species.hp
-    this.damage = this.species.damage
+    // Deeper floors breed tougher, harder-hitting versions of the same beasts.
+    const { vitality, ferocity } = floor.danger
+    this.hp = this.maxHp = Math.round(this.species.hp * vitality)
+    this.damage = [this.species.damage[0] + ferocity, this.species.damage[1] + ferocity]
     this.evasion = this.species.evasion
     this.x = x
     this.y = y
@@ -181,21 +185,23 @@ export class Monster implements Actor, Fighter {
 }
 
 const SAFE_RADIUS = 9 // no monsters this close to the stairs you arrive by
-const EMPTY_ROOM = 0.2
-const SLEEPING = 0.6
 
-/** Populate a floor: most rooms get one group, each of a single species. */
+/**
+ * Populate a floor: most rooms get one group, each of a single species. The
+ * deeper the floor, the fewer empty rooms, light sleepers and lone monsters.
+ */
 export function spawnMonsters(floor: Floor): Monster[] {
   const { map, rand, hero } = floor
   const { rooms } = floor.dungeon
+  const { emptyRoom, sleeping, crowd, depth } = floor.danger
   const int = (min: number, max: number) => min + Math.floor(rand() * (max - min + 1))
   const out: Monster[] = []
 
   for (const room of rooms) {
-    if (rand() < EMPTY_ROOM) continue
-    const kind = pickKind(rand)
-    const mood: Mood = rand() < SLEEPING ? 'asleep' : 'wander'
-    const size = int(1, SPECIES[kind].pack)
+    if (rand() < emptyRoom) continue
+    const kind = pickKind(rand, depth)
+    const mood: Mood = rand() < sleeping ? 'asleep' : 'wander'
+    const size = int(1, SPECIES[kind].pack + crowd)
     for (let i = 0; i < size; i++) {
       const x = int(room.x, room.x + room.w - 1)
       const y = int(room.y, room.y + room.h - 1)
@@ -207,8 +213,14 @@ export function spawnMonsters(floor: Floor): Monster[] {
   return out
 }
 
-function pickKind(rand: () => number): MonsterKind {
+/** Relative chance of meeting `kind` on floor `depth`. */
+function spawnWeight(kind: MonsterKind, depth: number) {
+  const { weight, deeper } = SPECIES[kind]
+  return depth <= 1 ? weight : Math.max(0.5, weight + deeper * (depth - 1))
+}
+
+function pickKind(rand: () => number, depth: number): MonsterKind {
   const kinds = Object.keys(SPECIES) as MonsterKind[]
-  let roll = rand() * kinds.reduce((sum, k) => sum + SPECIES[k].weight, 0)
-  return kinds.find((k) => (roll -= SPECIES[k].weight) < 0) ?? kinds[0]
+  let roll = rand() * kinds.reduce((sum, k) => sum + spawnWeight(k, depth), 0)
+  return kinds.find((k) => (roll -= spawnWeight(k, depth)) < 0) ?? kinds[0]
 }

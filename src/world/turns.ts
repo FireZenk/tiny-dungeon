@@ -39,10 +39,11 @@ export class TurnScheduler {
     if (i < this.index) this.index--
   }
 
-  clear() {
+  /** Drop every actor. The turn count survives unless `resetTick` (a whole new run). */
+  clear(resetTick = true) {
     this.actors = []
     this.index = 0
-    this.tick = 0
+    if (resetTick) this.tick = 0
   }
 
   /**

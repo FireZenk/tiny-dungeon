@@ -2,6 +2,7 @@ import { type Fighter, type Hit, strike } from './combat'
 import type { Floor } from './floor'
 import { ELIXIR_HP, HEAL_AMOUNT, Inventory, type Item, type ItemKind, ITEMS, SWIFT_TURNS } from './items'
 import type { Monster } from './monsters'
+import { T } from './tilemap'
 import { ACTION_COST, type Actor } from './turns'
 
 export type Intent = { kind: 'move'; dx: number; dy: number } | { kind: 'wait' } | { kind: 'use'; slot: number }
@@ -16,6 +17,8 @@ export type HeroEvent =
   | { kind: 'pickup'; item: Item; taken: boolean }
   /** Drank something from the pack; `healed` is the HP it actually restored. */
   | { kind: 'quaff'; item: ItemKind; healed: number }
+  /** Stepped onto the stairs down: the next floor awaits. */
+  | { kind: 'stairs' }
 
 const REGEN_TURNS = 10 // turns to recover one HP
 const BASE_SPEED = 100
@@ -48,12 +51,26 @@ export class Hero implements Actor, Fighter {
   private regen = 0
   private intent: Intent | null = null
   private events: HeroEvent[] = []
-  private readonly floor: Floor
+  private floor: Floor
 
   constructor(floor: Floor, x: number, y: number) {
     this.floor = floor
     this.x = x
     this.y = y
+  }
+
+  /**
+   * Walk down onto a new floor at `x`,`y`, keeping everything carried. Any
+   * half-made plan is dropped, and the hero gets the first move.
+   */
+  arrive(floor: Floor, x: number, y: number) {
+    this.floor = floor
+    this.x = x
+    this.y = y
+    this.intent = null
+    this.events = []
+    this.energy = ACTION_COST
+    return this
   }
 
   /** Queue the next action; ignored while one is already pending. */
@@ -126,6 +143,7 @@ export class Hero implements Actor, Fighter {
     this.steps++
     const item = this.floor.itemAt(nx, ny)
     if (item) this.pickUp(item)
+    if (this.floor.map.get(nx, ny) === T.Stairs) this.events.push({ kind: 'stairs' })
     return this.spend()
   }
 

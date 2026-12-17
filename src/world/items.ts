@@ -81,7 +81,7 @@ export function spawnItems(floor: Floor): Item[] {
       const y = int(room.y, room.y + room.h - 1)
       if (map.get(x, y) !== T.Floor || (x === hero.x && y === hero.y) || out.some((it) => it.x === x && it.y === y))
         continue
-      out.push(makeItem(pick(rand, 'weight'), x, y, rand))
+      out.push(makeItem(pick(rand, 'weight'), x, y, rand, floor.danger.riches))
     }
   }
   return out
@@ -90,12 +90,13 @@ export function spawnItems(floor: Floor): Item[] {
 const DROP_CHANCE = 0.3
 
 /** What a slain monster leaves behind, if anything. */
-export function rollDrop(rand: () => number, x: number, y: number): Item | null {
-  return rand() < DROP_CHANCE ? makeItem(pick(rand, 'drop'), x, y, rand) : null
+export function rollDrop(rand: () => number, x: number, y: number, riches = 1): Item | null {
+  return rand() < DROP_CHANCE ? makeItem(pick(rand, 'drop'), x, y, rand, riches) : null
 }
 
-function makeItem(kind: ItemKind, x: number, y: number, rand: () => number): Item {
-  return { kind, x, y, amount: kind === 'gold' ? 3 + Math.floor(rand() * 10) : 1 }
+/** Gold piles grow with `riches`, so deeper floors pay better. */
+function makeItem(kind: ItemKind, x: number, y: number, rand: () => number, riches: number): Item {
+  return { kind, x, y, amount: kind === 'gold' ? Math.round((3 + Math.floor(rand() * 10)) * riches) : 1 }
 }
 
 function pick(rand: () => number, by: 'weight' | 'drop'): ItemKind {
