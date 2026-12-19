@@ -3,14 +3,17 @@ import { GameLoop } from './engine/loop'
 import { Input, SLOT_ACTIONS } from './engine/input'
 import { clamp, easeOutQuad, lerp } from './engine/math'
 import { Screen, VIEW_H, VIEW_W } from './engine/screen'
+import { Sfx } from './engine/sfx'
 import { Floaters } from './gfx/floaters'
 import { Fog } from './gfx/fog'
 import { FLASH_TIME, Particles, Shake } from './gfx/juice'
 import { HealthBar } from './gfx/health'
+import { drawHudIcon, drawPanel, drawVignette } from './gfx/hud'
 import { drawIcon, drawItem, ITEM_LOOKS } from './gfx/items'
 import { Lighting } from './gfx/lighting'
 import { type Blow, GORE, MonsterView } from './gfx/monsters'
 import { TileRenderer } from './gfx/renderer'
+import { drawGameOver, drawTitle, GAME_OVER_READY, rowsShown } from './gfx/screens'
 import { BUMP_TIME, drawSprite, IMPACT_TIME, lungeOffset, SPRITE_X, SPRITE_Y, STEP_TIME } from './gfx/sprites'
 import { TILE, Tileset } from './gfx/tileset'
 import { PALETTE } from './palette'
@@ -20,6 +23,8 @@ import { danger, floorName, floorSeed } from './world/depth'
 import { Floor } from './world/floor'
 import type { Intent } from './world/hero'
 import { type Item, type ItemKind, ITEMS, PACK_SLOTS } from './world/items'
+import type { MonsterKind } from './world/monsters'
+import { loadBest, type RunResult, submitRun } from './world/records'
 import { T } from './world/tilemap'
 import { TurnScheduler } from './world/turns'
 
@@ -27,9 +32,10 @@ const CAMERA_LAG = 8 // higher = snappier follow
 const REPEAT_DELAY = 0.2 // hold a key this long and the hero keeps walking
 const WAIT_FX_TIME = 0.7
 const BLOW_GAP = 0.08 // between attackers, so a mob's hits can be told apart
-const DEATH_FADE = 0.6 // seconds for the "you died" veil to settle
 const SIGHT_RADIUS = 8 // tiles the hero can see in the dark
 const TOAST_TIME = 2.4 // seconds a message stays up (the last 0.5 fading)
+const TITLE_DRIFT = 0.05 // radians per second of the title screen's slow pan
+const LOW_HP = 0.3 // fraction of max HP where the bar blinks and the edges bleed
 
 // Going down the stairs: the step lands, the world fades to black, the floor
 // name holds for a beat, then the new floor fades in.
@@ -99,6 +105,9 @@ interface Vec {
   y: number
 }
 
+/** The title card over a drifting dungeon, or an actual run (alive or dead). */
+type Scene = 'title' | 'play'
+
 export class Game {
   private readonly screen: Screen
   private readonly input = new Input()
@@ -110,6 +119,9 @@ export class Game {
   private readonly floaters = new Floaters()
   private readonly shake = new Shake()
   private readonly particles = new Particles()
+  private readonly sfx = new Sfx()
+  private scene: Scene = 'title'
+  private titleTime = 0
 
   private readonly turns = new TurnScheduler()
   private floor!: Floor
@@ -128,6 +140,12 @@ export class Game {
   /** Seconds into a trip down the stairs, or null while on solid ground. */
   private descent: number | null = null
   private stairsSpotted = false
+  /** Whatever landed the last blow on the hero. */
+  private killer: MonsterKind | null = null
+  /** The run as it ended, once the hero has visibly fallen. */
+  private result: RunResult | null = null
+  private best: RunResult | null = loadBest()
+  private newBest = false
 
   // Previous and current pixel state, interpolated on render.
   private prev: Vec = { x: 0, y: 0 }
@@ -183,10 +201,43 @@ export class Game {
   /** A whole new descent from floor 1, with a fresh hero. */
   private newRun(seed: number) {
     this.runSeed = seed
+    this.killer = null
+    this.result = null
+    this.newBest = false
     this.turns.clear()
     this.enterFloor(1)
     // Shareable: the URL hash always holds the run's seed.
     history.replaceState(null, '', `#${seedLabel(seed)}`)
+  }
+
+  /** Off the title card (or a grave) and into the dungeon. */
+  private play(seed: number) {
+    if (this.scene === 'play' || seed !== this.runSeed) this.newRun(seed)
+    this.scene = 'play'
+    this.holdBlocked = true // the key that started the run is not a first step
+    this.sfx.play('start')
+    this.say(`FLOOR 1 - ${floorName(1)}`, PALETTE.ember)
+  }
+
+  /**
+   * Title screen: the first floor, fully lit, drifts slowly under the logo. The
+   * camera eases back onto the hero when the run starts.
+   */
+  private updateTitle(dt: number) {
+    const { input } = this
+    this.titleTime += dt
+    if (input.pressed('confirm') || input.pressed('wait')) this.play(this.runSeed)
+    else if (input.pressed('regen')) {
+      this.newRun(randomSeed())
+      this.sfx.play('select')
+    }
+    const a = this.titleTime * TITLE_DRIFT * Math.PI * 2
+    const spanX = Math.max(0, this.map.w * TILE - VIEW_W) / 2
+    const spanY = Math.max(0, this.map.h * TILE - VIEW_H) / 2
+    const target = { x: spanX + Math.sin(a) * spanX * 0.8, y: spanY + Math.sin(a * 0.7 + 1) * spanY * 0.8 }
+    const k = Math.min(1, dt * 1.5)
+    this.cam.x += (target.x - this.cam.x) * k
+    this.cam.y += (target.y - this.cam.y) * k
   }
 
   /**
@@ -252,20 +303,39 @@ export class Game {
     if (this.stairsSpotted || !this.vision.sees(stairs.x, stairs.y)) return
     this.stairsSpotted = true
     this.say('YOU SPOT THE STAIRS DOWN', PALETTE.flame)
+    this.sfx.play('spot')
   }
 
   private update(dt: number) {
     const { input } = this
     if (input.pressed('debug')) this.showDebug = !this.showDebug
-    if (input.pressed('tiles')) this.showTileset = !this.showTileset
-    if (input.pressed('map')) this.showMap = !this.showMap
-    if (input.pressed('fog')) this.revealed = !this.revealed
-    if (input.pressed('regen')) this.newRun(randomSeed())
     if (input.pressed('pause')) this.loop.paused = true
+    if (input.pressed('mute')) {
+      const muted = this.sfx.toggle()
+      this.sfx.play('select')
+      if (this.scene === 'play') this.say(muted ? 'SOUND OFF' : 'SOUND ON', PALETTE.dim)
+    }
 
     this.time += dt
     this.prev = { ...this.heroPx }
     this.prevCam = { ...this.cam }
+    // Torchlight: layered sines read as an organic flicker.
+    this.flicker = 1 + 0.04 * Math.sin(this.time * 9) + 0.03 * Math.sin(this.time * 23.7)
+
+    if (this.scene === 'title') {
+      this.updateTitle(dt)
+      input.endFrame()
+      return
+    }
+
+    if (input.pressed('tiles')) this.showTileset = !this.showTileset
+    if (input.pressed('map')) this.showMap = !this.showMap
+    if (input.pressed('fog')) this.revealed = !this.revealed
+    if (input.pressed('regen')) this.play(randomSeed())
+    if (this.result && this.deathFx >= GAME_OVER_READY) {
+      if (input.pressed('confirm')) this.play(randomSeed())
+      else if (input.pressed('retry')) this.play(this.runSeed)
+    }
 
     if (!this.showTileset && !this.showMap && !this.hero.dead && this.descent === null) this.readIntent(dt)
 
@@ -281,6 +351,7 @@ export class Game {
       if (e.kind === 'step') {
         this.anim = { kind: 'step', fromX: e.fromX, fromY: e.fromY, t: 0 }
         delay = STEP_TIME
+        this.sfx.play('step')
         // Swiftness leaves a cold shimmer where the hero just was.
         if (this.hero.swift > 0) {
           this.particles.burst({ ...spot(e.fromX, e.fromY), colors: SWIFT_TRAIL, count: 3, speed: 10, gravity: false, glow: true, life: 0.4 })
@@ -291,6 +362,7 @@ export class Game {
         this.anim = { kind: 'rest', t: 0 }
         delay = STEP_TIME
         this.onQuaff(e.item, e.healed)
+        this.sfx.play('quaff')
       } else if (e.kind === 'attack') {
         this.anim = { kind: 'bump', dx: e.dx, dy: e.dy, t: 0 }
         this.holdBlocked = true // every swing is a deliberate key press
@@ -298,7 +370,9 @@ export class Game {
         this.monsters.find((v) => v.monster === e.target)?.wound(IMPACT_TIME)
         this.floaters.hit(e.hit, e.target.x, e.target.y, e.hit.crit ? PALETTE.flame : PALETTE.bone, IMPACT_TIME)
         this.impact(e.target, e.hit, GORE[e.target.name], e.dx, e.dy, IMPACT_TIME)
+        this.sfx.play(e.hit.crit ? 'crit' : e.hit.damage ? 'hit' : 'miss', IMPACT_TIME)
         if (e.target.dead) {
+          this.sfx.play('kill', IMPACT_TIME)
           this.turns.remove(e.target)
           this.splatter(e.target, GORE[e.target.name], 20, 80, IMPACT_TIME)
           this.shake.add(SHAKE_KILL, IMPACT_TIME)
@@ -313,12 +387,14 @@ export class Game {
           IMPACT_TIME,
         )
         this.shake.add(SHAKE_BUMP, IMPACT_TIME)
+        this.sfx.play('bump', IMPACT_TIME)
       } else if (e.kind === 'wait') {
         this.anim = { kind: 'rest', t: 0 } // paces held waits like walking
         this.waitFx = WAIT_FX_TIME
       } else if (e.kind === 'stairs') {
         this.descent = 0
         this.buffered = null
+        this.sfx.play('stairs', STEP_TIME)
         this.holdBlocked = true
       }
     }
@@ -326,7 +402,7 @@ export class Game {
     this.updateDescent(dt)
     this.watchStairs()
     this.health.update(dt)
-    if (this.fallen) this.deathFx += dt
+    this.updateDeath(dt)
     this.floaters.update(dt)
     this.particles.update(dt)
     this.shake.update(dt)
@@ -341,23 +417,43 @@ export class Game {
     this.cam.x += (target.x - this.cam.x) * k
     this.cam.y += (target.y - this.cam.y) * k
 
-    // Torchlight: layered sines read as an organic flicker.
-    this.flicker = 1 + 0.04 * Math.sin(this.time * 9) + 0.03 * Math.sin(this.time * 23.7)
-
     input.endFrame()
   }
 
+  /**
+   * Once the hero has visibly fallen: file the run (and maybe a new best), then
+   * tick as each stat row of the game-over screen counts up.
+   */
+  private updateDeath(dt: number) {
+    if (!this.fallen) return
+    if (!this.result) {
+      const { hero } = this
+      this.result = { depth: this.depth, kills: hero.kills, gold: hero.gold, turns: this.turns.tick }
+      this.newBest = submitRun(this.result)
+      this.best = loadBest()
+    }
+    const before = this.deathFx
+    this.deathFx += dt
+    if (rowsShown(this.deathFx) > rowsShown(before)) this.sfx.play('select')
+    if (this.newBest && before < GAME_OVER_READY && this.deathFx >= GAME_OVER_READY) this.sfx.play('pickup')
+  }
+
   private updateMonsters(dt: number, delay: number) {
-    const blows: Blow[] = []
+    const blows: (Blow & { by: MonsterKind })[] = []
+    let alerted = false
     for (const view of this.monsters) {
       const seen = this.vision.sees(view.monster.x, view.monster.y)
       if (seen && !view.met) {
         view.met = true
         this.holdBlocked = true // new company: stop auto-walking and let the player react
       }
-      blows.push(...view.play(view.monster.takeEvents(), delay + blows.length * BLOW_GAP))
+      const events = view.monster.takeEvents()
+      alerted ||= seen && events.some((e) => e.kind === 'alert')
+      const by = view.monster.name
+      blows.push(...view.play(events, delay + blows.length * BLOW_GAP).map((b) => ({ ...b, by })))
       view.update(dt, seen || this.revealed)
     }
+    if (alerted) this.sfx.play('alert')
     this.monsters = this.monsters.filter((v) => !v.gone)
     if (!blows.length) return
     this.holdBlocked = true // under attack: no sleepwalking through it
@@ -365,14 +461,17 @@ export class Game {
       this.floaters.hit(hit, this.hero.x, this.hero.y, PALETTE.wound, at)
       if (hit.damage) this.heroFlash.push(-at)
       this.impact(this.hero, hit, HERO_BLOOD, 0, 0, at, SHAKE_HURT)
+      this.sfx.play(hit.damage ? 'hurt' : 'miss', at)
     }
     // Dropping at the first blow reads as a reaction; dying waits for the last one.
     const times = blows.map((b) => b.at)
     const last = Math.max(...times)
     this.health.hold(this.hero.dead ? last : Math.min(...times))
     if (this.hero.dead) {
+      this.killer = blows.reduce((a, b) => (b.at > a.at ? b : a)).by
       this.splatter(this.hero, HERO_BLOOD, 28, 90, last)
       this.shake.add(SHAKE_DEATH, last)
+      this.sfx.play('death', last)
     }
   }
 
@@ -408,8 +507,10 @@ export class Game {
     const { name } = ITEMS[item.kind]
     if (!taken) {
       this.say(`PACK FULL - ${name} LEFT BEHIND`, PALETTE.dim)
+      this.sfx.play('denied', delay)
       return
     }
+    this.sfx.play(item.kind === 'gold' ? 'gold' : 'pickup', delay)
     this.particles.burst(
       { ...spot(item.x, item.y), colors: [look.tint, PALETTE.bone], count: 8, speed: 30, gravity: false, glow: true, life: 0.5 },
       delay,
@@ -446,7 +547,10 @@ export class Game {
     const slot = SLOT_ACTIONS.findIndex((a) => input.pressed(a))
     if (slot >= 0) {
       if (this.hero.pack.slots[slot]) this.buffered = { kind: 'use', slot }
-      else this.say(`SLOT ${slot + 1} IS EMPTY`, PALETTE.dim)
+      else {
+        this.say(`SLOT ${slot + 1} IS EMPTY`, PALETTE.dim)
+        this.sfx.play('denied')
+      }
       this.holdBlocked = true
       return
     }
@@ -520,10 +624,12 @@ export class Game {
 
     ctx.fillStyle = PALETTE.void
     ctx.fillRect(0, 0, VIEW_W, VIEW_H)
-    this.tiles.draw(ctx, camX, camY, this.time, this.revealed ? null : this.vision)
+    const title = this.scene === 'title'
+    const all = this.revealed || title // no fog: the cheat, or the title's lit-up overview
+    this.tiles.draw(ctx, camX, camY, this.time, all ? null : this.vision)
     const loot = this.visibleItems(camX, camY)
     for (const { item, x: ix, y: iy } of loot) drawItem(ctx, item, ix, iy, this.time)
-    if (this.awaitingInput()) this.drawTurnCursor(ctx, x, y)
+    if (!title && this.awaitingInput()) this.drawTurnCursor(ctx, x, y)
     // Back to front, so whoever stands lower on screen overlaps the rest.
     const creatures = [
       {
@@ -550,45 +656,52 @@ export class Game {
     this.lighting.add(x + TILE / 2, y + TILE / 2, 96 * this.flicker, 1)
     for (const t of this.tiles.visibleTorches(camX, camY)) {
       // A torch only casts light while the hero can see it.
-      const lit = this.revealed ? 1 : this.fog.litAt(t.tx, t.ty)
+      const lit = all ? 1 : this.fog.litAt(t.tx, t.ty)
       if (lit === 0) continue
       const f = 1 + 0.06 * Math.sin(this.time * 11 + t.seed) + 0.04 * Math.sin(this.time * 27 + t.seed * 3)
       this.lighting.add(t.x, t.y, 60 * f, 0.9 * lit)
     }
     // The way down smoulders, so it can be picked out across a dark room.
     const { stairs } = this.dungeon
-    if (this.revealed || this.vision.sees(stairs.x, stairs.y)) {
+    if (all || this.vision.sees(stairs.x, stairs.y)) {
       const glow = 1 + 0.15 * Math.sin(this.time * 3)
       this.lighting.add(stairs.x * TILE - camX + TILE / 2, stairs.y * TILE - camY + TILE / 2, 26 * glow, 0.5)
     }
     // Potions in sight shine faintly through the gloom.
     for (const { item, x: ix, y: iy } of loot) {
-      if (ITEM_LOOKS[item.kind].glow && (this.revealed || this.vision.sees(item.x, item.y))) {
+      if (ITEM_LOOKS[item.kind].glow && (all || this.vision.sees(item.x, item.y))) {
         this.lighting.add(ix + TILE / 2, iy + TILE / 2 + 2, 18 * this.flicker, 0.35)
       }
     }
     this.lighting.apply(ctx)
     this.particles.draw(ctx, camX, camY, true)
-    if (!this.revealed) this.fog.draw(ctx, camX, camY)
+    if (!all) this.fog.draw(ctx, camX, camY)
 
     for (const m of this.monsters) m.drawStatus(ctx, camX, camY, alpha, this.time)
     this.floaters.draw(ctx, camX, camY)
     if (this.waitFx > 0) this.drawWaitFx(ctx, x, y)
-    if (this.fallen) this.drawFallen(ctx)
-    this.drawHealth(ctx)
-    this.drawPack(ctx)
-    drawTextCentered(ctx, 'TINY DUNGEON', VIEW_W / 2, 6, PALETTE.flame, 2)
-    const turn = `TURN ${this.turns.tick}`
-    drawText(ctx, turn, VIEW_W - textWidth(turn) - 4, 4, PALETTE.ember)
-    const depth = `FLOOR ${this.depth}`
-    drawText(ctx, depth, VIEW_W - textWidth(depth) - 4, 12, PALETTE.bone)
-    drawTextCentered(
-      ctx,
-      'WASD MOVE/ATTACK  -  SPACE WAIT  -  1-6 USE  -  M MAP  -  N NEW  -  P PAUSE',
-      VIEW_W / 2,
-      VIEW_H - 9,
-      PALETTE.dim,
-    )
+    if (title) {
+      drawTitle(ctx, { time: this.titleTime, seed: seedLabel(this.runSeed), best: this.best, muted: this.sfx.muted, tileset: this.tileset })
+      if (this.showDebug) this.drawDebug(ctx, x + camX, y + camY, camX, camY)
+      if (this.loop.paused) this.drawPaused(ctx)
+      return
+    }
+    this.drawLowHealth(ctx)
+    this.drawHud(ctx)
+    if (this.result) {
+      drawGameOver(ctx, {
+        t: this.deathFx,
+        time: this.time,
+        run: this.result,
+        killer: this.killer,
+        floorName: floorName(this.depth),
+        best: this.best,
+        newBest: this.newBest,
+      })
+    } else {
+      this.drawPack(ctx)
+      drawTextCentered(ctx, 'WASD MOVE  SPACE WAIT  1-6 USE  M MAP  N NEW  X SOUND  P PAUSE', VIEW_W / 2, VIEW_H - 9, PALETTE.dim)
+    }
 
     if (this.showMap) this.drawMinimap(ctx)
     if (this.showTileset) this.drawTileset(ctx)
@@ -607,36 +720,61 @@ export class Game {
     return this.health.hp <= 0
   }
 
-  /** Hero health, top left. The bar blinks when it's nearly over. */
-  private drawHealth(ctx: CanvasRenderingContext2D) {
+  /**
+   * Status plates in the top corners. Left: health (blinking when low), gold,
+   * blade damage and any swiftness left. Right: floor, turn and kill count, plus
+   * a muted speaker when the sound is off.
+   */
+  private drawHud(ctx: CanvasRenderingContext2D) {
+    const { hero } = this
     const { hp } = this.health
-    const low = hp <= this.hero.maxHp * 0.3 && Math.sin(this.time * 8) > 0
-    drawText(ctx, 'HP', 4, 4, PALETTE.ember)
-    this.health.draw(ctx, 14, 4, 40, 5, low ? PALETTE.flame : PALETTE.blood)
-    drawText(ctx, `${hp}/${this.hero.maxHp}`, 58, 4, PALETTE.bone)
+    const low = hp <= hero.maxHp * LOW_HP && Math.sin(this.time * 8) > 0
+    drawPanel(ctx, 2, 2, 80, hero.swift > 0 ? 27 : 19)
+    drawHudIcon(ctx, 'heart', 5, 5)
+    this.health.draw(ctx, 13, 5, 40, 5, low ? PALETTE.flame : PALETTE.blood)
+    drawText(ctx, `${hp}/${hero.maxHp}`, 57, 5, low ? PALETTE.flame : PALETTE.bone)
+    drawHudIcon(ctx, 'coin', 5, 13)
+    drawText(ctx, `${hero.gold}`, 12, 13, PALETTE.gold)
+    drawHudIcon(ctx, 'sword', 44, 13)
+    drawText(ctx, `${hero.damage[0]}-${hero.damage[1]}`, 51, 13, PALETTE.bone)
+    if (hero.swift > 0) {
+      const fading = hero.swift <= 4 && Math.sin(this.time * 10) < 0
+      drawHudIcon(ctx, 'wing', 5, 21)
+      drawText(ctx, `SWIFT ${hero.swift}`, 12, 21, fading ? PALETTE.sky : PALETTE.skyLight)
+    }
+
+    const right = VIEW_W - 5
+    drawPanel(ctx, VIEW_W - 50, 2, 48, 27)
+    const depth = `FLOOR ${this.depth}`
+    drawText(ctx, depth, right - textWidth(depth), 5, PALETTE.flame)
+    const turn = `TURN ${this.turns.tick}`
+    drawText(ctx, turn, right - textWidth(turn), 13, PALETTE.boneShade)
+    const kills = `${hero.kills}`
+    drawText(ctx, kills, right - textWidth(kills), 21, PALETTE.bone)
+    drawHudIcon(ctx, 'skull', right - textWidth(kills) - 7, 21)
+    if (this.sfx.muted) drawHudIcon(ctx, 'mute', VIEW_W - 47, 21)
+  }
+
+  /** Close to death, the edges of the screen pulse red. */
+  private drawLowHealth(ctx: CanvasRenderingContext2D) {
+    const { hp } = this.health
+    const { maxHp } = this.hero
+    if (hp <= 0 || hp > maxHp * LOW_HP) return
+    const danger = 1 - hp / (maxHp * LOW_HP) // 0 at the threshold, 1 on the brink
+    drawVignette(ctx, (0.5 + 0.5 * danger) * (0.65 + 0.35 * Math.sin(this.time * 5)))
   }
 
   /** Items on explored ground inside the view, with their tile's screen position. */
   private visibleItems(camX: number, camY: number) {
     return this.floor.items
-      .filter((item) => this.revealed || this.vision.knows(item.x, item.y))
+      .filter((item) => this.revealed || this.scene === 'title' || this.vision.knows(item.x, item.y))
       .map((item) => ({ item, x: item.x * TILE - camX, y: item.y * TILE - camY }))
       .filter(({ x, y }) => x > -TILE && y > -TILE && x < VIEW_W && y < VIEW_H)
   }
 
-  /**
-   * Gold and swiftness under the health bar; the pack as a row of numbered
-   * slots along the bottom, with the latest message floating over it.
-   */
+  /** The pack as a row of numbered slots along the bottom, with the latest message floating over it. */
   private drawPack(ctx: CanvasRenderingContext2D) {
     const { hero } = this
-    drawText(ctx, 'GOLD', 4, 12, PALETTE.ember)
-    drawText(ctx, `${hero.gold}`, 22, 12, PALETTE.gold)
-    if (hero.swift > 0) {
-      const fading = hero.swift <= 4 && Math.sin(this.time * 10) < 0
-      drawText(ctx, `SWIFT ${hero.swift}`, 4, 20, fading ? PALETTE.sky : PALETTE.skyLight)
-    }
-
     const cell = 12
     const gap = 2
     const w = PACK_SLOTS * cell + (PACK_SLOTS - 1) * gap
@@ -665,20 +803,6 @@ export class Game {
       drawTextCentered(ctx, text.toUpperCase(), VIEW_W / 2, oy - 10, color)
       ctx.globalAlpha = 1
     }
-  }
-
-  /** The end of the road: dim the dungeon and offer another one. */
-  private drawFallen(ctx: CanvasRenderingContext2D) {
-    const k = Math.min(1, this.deathFx / DEATH_FADE)
-    const { kills } = this.hero
-    ctx.globalAlpha = k
-    ctx.fillStyle = 'rgba(13, 11, 20, 0.6)'
-    ctx.fillRect(0, 0, VIEW_W, VIEW_H)
-    drawTextCentered(ctx, 'YOU DIED', VIEW_W / 2, 48, PALETTE.blood, 3)
-    const score = `FLOOR ${this.depth}  -  ${kills} ${kills === 1 ? 'KILL' : 'KILLS'}  -  ${this.hero.gold} GOLD  -  ${this.turns.tick} TURNS`
-    drawTextCentered(ctx, score, VIEW_W / 2, 118, PALETTE.bone)
-    drawTextCentered(ctx, 'PRESS N FOR A NEW DUNGEON', VIEW_W / 2, 130, PALETTE.ember)
-    ctx.globalAlpha = 1
   }
 
   /**

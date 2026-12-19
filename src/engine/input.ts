@@ -11,6 +11,9 @@ export type Action =
   | 'map'
   | 'fog'
   | 'regen'
+  | 'confirm'
+  | 'retry'
+  | 'mute'
   | SlotAction
 
 /** Number row 1-6: use whatever sits in that pack slot. */
@@ -41,6 +44,10 @@ const BINDINGS: Record<string, Action> = {
   KeyM: 'map',
   KeyV: 'fog',
   KeyN: 'regen',
+  Enter: 'confirm',
+  NumpadEnter: 'confirm',
+  KeyR: 'retry',
+  KeyX: 'mute',
   Digit1: 'slot1',
   Digit2: 'slot2',
   Digit3: 'slot3',

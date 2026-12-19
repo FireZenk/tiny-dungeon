@@ -17,7 +17,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 - [x] Juice — screen shake, hit flash, particles — trauma-based camera shake (squared, smooth-noise, world only so the HUD stays still, off under `prefers-reduced-motion`), sprites that flash white the instant a blow lands, and pixel particles timed to each impact: goo, blood and bone chips sprayed along the blow, glowing sparks on crits, dust on misses and wall bumps, and a full burst when anything dies
 - [x] Items, potions and inventory — loot scattered through the rooms and dropped by slain monsters, picked up by walking over it: gold and whetstones (+1 damage) count at once, while healing potions, swiftness potions (double speed for 20 moves) and rare elixirs of vigor (+4 max HP and a full heal) go into a six-slot pack of stacks; drinking costs a turn, potions glow faintly in the dark, loot glints on the floor and the minimap, and every pickup and sip gets sparkles, numbers and a one-line message
 - [x] Stairs, multiple floors, difficulty scaling — step onto the stairs to fade into the next floor (title card with its number and name), keeping HP, pack and gold; every floor is derived from the run's seed so one shared link replays the whole descent, and each one down is bigger and meaner: tougher, harder-hitting monsters in fuller, more wakeful rooms, skeletons and bats crowding out the slimes, and fatter gold piles. The stairs smoulder in the dark and get called out the first time you see them
-- [ ] HUD, title / game-over screens and SFX
+- [x] HUD, title / game-over screens and SFX — a title card over the first floor drifting by in torchlight (with your best run and the seed), status plates with pixel icons for health, gold, blade damage, swiftness, floor, turns and kills, edges that bleed red when you're nearly dead, and a game-over screen that names your killer and tallies the run into a score kept as your best in `localStorage`; every step, swing, crit, kill, pickup, sip and flight of stairs has its own chiptune blip, synthesized live with Web Audio (no sound files) and timed to land with the blow
 - [ ] Live demo on GitHub Pages
 
 ## Controls
@@ -31,7 +31,10 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 | 1–6 | Use the item in that pack slot |
 | M | Toggle floor minimap |
 | V | Toggle fog of war (reveals the whole floor) |
+| Enter | Start the run (title) / new dungeon (game over) |
+| R | Retry the same seed (game over) |
 | N | Start a new run (new seed, floor 1) |
+| X | Toggle sound (remembered) |
 | T | Toggle tileset viewer |
 | F3 or `` ` `` | Toggle debug overlay (FPS, UPS, position, turn, energy, kills, gold, damage, speed, items, seed, explored %, foes, floor and floor seed, scale) |
 | P / Esc | Pause |
@@ -40,6 +43,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 
 - [Vite](https://vite.dev) + TypeScript
 - Canvas 2D — no engine, no runtime dependencies
+- Web Audio API — every sound effect synthesized in code
 - [oxlint](https://oxc.rs) for linting
 
 ## Run locally
