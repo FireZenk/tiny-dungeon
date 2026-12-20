@@ -5,6 +5,10 @@
 A turn-based dungeon crawler written from scratch in TypeScript on a plain `<canvas>`: no game engine, no framework,
 just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn 3×5 bitmap font.
 
+**Play it → [firezenk.github.io/tiny-dungeon](https://firezenk.github.io/tiny-dungeon/)**
+
+![tiny-dungeon demo: the title card, then a hero exploring the first floor, fighting rats and slimes and picking up gold and potions](docs/demo.gif)
+
 ## Features
 
 - [x] Vite + TypeScript scaffold with a fixed-timestep game loop — 60 updates/s with render interpolation, integer-scaled pixel-perfect canvas, keyboard input, bitmap font, F3 debug overlay and auto-pause on blur
@@ -18,7 +22,7 @@ just a fixed-timestep loop, a pixel-perfect 320×180 backbuffer and a hand-drawn
 - [x] Items, potions and inventory — loot scattered through the rooms and dropped by slain monsters, picked up by walking over it: gold and whetstones (+1 damage) count at once, while healing potions, swiftness potions (double speed for 20 moves) and rare elixirs of vigor (+4 max HP and a full heal) go into a six-slot pack of stacks; drinking costs a turn, potions glow faintly in the dark, loot glints on the floor and the minimap, and every pickup and sip gets sparkles, numbers and a one-line message
 - [x] Stairs, multiple floors, difficulty scaling — step onto the stairs to fade into the next floor (title card with its number and name), keeping HP, pack and gold; every floor is derived from the run's seed so one shared link replays the whole descent, and each one down is bigger and meaner: tougher, harder-hitting monsters in fuller, more wakeful rooms, skeletons and bats crowding out the slimes, and fatter gold piles. The stairs smoulder in the dark and get called out the first time you see them
 - [x] HUD, title / game-over screens and SFX — a title card over the first floor drifting by in torchlight (with your best run and the seed), status plates with pixel icons for health, gold, blade damage, swiftness, floor, turns and kills, edges that bleed red when you're nearly dead, and a game-over screen that names your killer and tallies the run into a score kept as your best in `localStorage`; every step, swing, crit, kill, pickup, sip and flight of stairs has its own chiptune blip, synthesized live with Web Audio (no sound files) and timed to land with the blow
-- [ ] Live demo on GitHub Pages
+- [x] Live demo on GitHub Pages — linted, built and deployed by GitHub Actions on every push to `main`, with an Open Graph card for link previews
 
 ## Controls
 
@@ -54,6 +58,11 @@ npm run dev
 ```
 
 Open http://localhost:5173.
+
+## Deploy
+
+[`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) lints, builds and publishes `dist/` to GitHub Pages.
+Production builds use the `/tiny-dungeon/` base path; `npm run build && npm run preview` serves the same thing locally.
 
 ## License
 
